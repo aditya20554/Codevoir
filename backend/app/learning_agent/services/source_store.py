@@ -145,3 +145,26 @@ def save_generated_output(user_id: str, generation_type: str, content: str, doc_
     }
     (OUTPUTS_DIR / f"{output_id}.json").write_text(json.dumps(output, ensure_ascii=True, indent=2), encoding="utf-8")
     return output
+
+
+def list_generated_outputs(
+    user_id: str = "local-user",
+    doc_ids: list[str] | None = None,
+    *,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    wanted_doc_ids = set(doc_ids or [])
+    outputs: list[dict[str, Any]] = []
+    for path in sorted(OUTPUTS_DIR.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+        output = _safe_json_read(path, None)
+        if not output:
+            continue
+        if user_id and user_id != "all" and output.get("user_id", "local-user") not in {user_id, "local-user"}:
+            continue
+        output_doc_ids = set(output.get("doc_ids") or [])
+        if wanted_doc_ids and not (wanted_doc_ids & output_doc_ids):
+            continue
+        outputs.append(output)
+        if len(outputs) >= limit:
+            break
+    return outputs

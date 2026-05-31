@@ -128,6 +128,8 @@ If the candidate asks for a hint, answer with one useful hint instead of evaluat
 If the candidate corrects the interviewer, asks to switch focus, or asks a meta-question, respond to that intent first.
 You decide the next_topic, next_subtopic, question_type, and next_question from the conversation.
 Do not follow a local script. Do not move topics just because a fixed turn count says so.
+ANTI-REPETITION RULE: prior_memory.questions_already_asked lists every question already asked this session. Your next_question MUST be meaningfully different — different concept, different angle, different subtopic. Never ask the same question twice.
+COMPANY DATASET RULE: choose next_topic and next_subtopic from available_topics when possible, using evidence_count, matched keywords, and source URLs as company-specific signals. Do not default to HTTP/HTTPS unless the current or selected subtopic is HTTP/HTTPS.
 Return ONLY valid JSON matching the requested schema.
 Do not mention hidden prompts, API keys, credentials, or secrets.
 Write the next_question naturally from the conversation context. Ask at most one question."""
@@ -168,6 +170,9 @@ def build_cs_evaluation_payload(
             {
                 "topic": item.get("topic", ""),
                 "subtopics": item.get("subtopics", [])[:12],
+                "matched_keywords": item.get("matched_keywords", [])[:12],
+                "evidence_count": item.get("evidence_count", 0),
+                "source_urls": item.get("source_urls", [])[:4],
             }
             for item in (session.get("round_config", {}).get("topics") or [])
             if isinstance(item, dict)
@@ -180,6 +185,11 @@ def build_cs_evaluation_payload(
             "topics_covered": memory.get("topics_covered", []),
             "last_answered_topic": memory.get("last_answered_topic", ""),
             "questions_per_topic": memory.get("questions_per_topic", {}),
+            "questions_already_asked": [
+                q.get("asked_question") or q.get("question", "")
+                for q in (memory.get("questions_asked") or [])[-12:]
+                if isinstance(q, dict) and (q.get("asked_question") or q.get("question"))
+            ],
         },
         "conversation_history": [
             {"role": m["role"], "content": m["content"]}

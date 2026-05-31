@@ -75,12 +75,20 @@ def main():
             "weak_topics": ["Operating Systems"],
             "latest_scores": {"clarity": 8, "correctness": 7, "application": 6, "depth": 6, "communication": 8},
             "latest_flags": ["Answer needs a practical example."],
-            "scratchpad_history": [{"topic": "DBMS", "mode": "sql", "content": "SELECT * FROM users;"}],
-            "questions_asked": [{"topic": "DBMS", "question_type": "concept", "answer_excerpt": "Transactions group operations.", "scores": {"clarity": 8, "correctness": 7, "application": 6, "depth": 6, "communication": 8}}],
+            "questions_asked": [{
+                "topic": "DBMS",
+                "asked_subtopic": "Transactions",
+                "asked_question_type": "concept",
+                "asked_question": "What is a database transaction and why does ACID matter?",
+                "answer_excerpt": "Transactions group operations.",
+                "scores": {"clarity": 8, "correctness": 7, "application": 6, "depth": 6, "communication": 8},
+            }],
         },
     ))
     assert_true(cs_report["round_breakdown"]["type"] == "cs_fundamentals", "CS report should include CS breakdown.")
-    assert_true(cs_report["round_breakdown"]["scratchpad_observations"], "CS report should include scratchpad evidence.")
+    assert_true(cs_report["round_breakdown"]["topics_asked"], "CS report should list topics actually asked.")
+    assert_true(cs_report["round_breakdown"]["topics_asked"][0]["subtopic"] == "Transactions", "CS report should include asked subtopics.")
+    assert_true("ACID" in cs_report["round_breakdown"]["topics_asked"][0]["question"], "CS report should include asked question text.")
     assert_true(cs_report["parameter_scores"], "CS report should expose parameter scores.")
 
     wrong_cs_report = build_feedback_report(session_with(

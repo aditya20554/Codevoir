@@ -285,12 +285,15 @@ def _cs_section(session: dict[str, Any]) -> dict[str, Any]:
     if parameter_scores:
         score = _avg_dict({item["name"]: item["score"] for item in parameter_scores})
     topic_mastery = _topic_mastery_from_questions(questions)
+    topics_asked = _cs_topics_asked_from_memory(memory)
     return {
         "type": "cs_fundamentals",
         "title": "CS Fundamentals Round",
         "round_score": round(score or 35, 1),
         "parameter_scores": parameter_scores,
         "topic_mastery": topic_mastery,
+        "topics_asked": topics_asked,
+        "topic_names_asked": _dedupe([item["topic"] for item in topics_asked if item.get("topic")]),
         "scoring_explanation": (
             "CS Fundamentals scoring follows real interview judgment: correctness is the gate. "
             "A clear but wrong answer is capped low, while high scores require correct definitions, practical application, "
@@ -489,6 +492,52 @@ def _cs_report_evidence(questions: list[dict[str, Any]]) -> list[dict[str, Any]]
     return evidence
 
 
+def _cs_topics_asked_from_memory(memory: dict[str, Any]) -> list[dict[str, Any]]:
+    asked: list[dict[str, Any]] = []
+    for idx, question in enumerate(memory.get("questions_asked", []) or [], start=1):
+        if not isinstance(question, dict):
+            continue
+        topic = str(question.get("topic", "") or "").strip()
+        asked_question = str(question.get("asked_question") or question.get("question") or "").strip()
+        subtopic = str(question.get("asked_subtopic") or question.get("subtopic") or "").strip()
+        question_type = str(question.get("asked_question_type") or question.get("question_type") or "").strip()
+        if topic or subtopic or asked_question:
+            asked.append({
+                "turn": question.get("answered_turn") or question.get("turn") or idx,
+                "topic": topic,
+                "subtopic": subtopic,
+                "question_type": question_type,
+                "question": asked_question,
+                "answered": bool(str(question.get("answer_excerpt") or question.get("answer_text") or "").strip()),
+            })
+
+    pending = memory.get("pending_question", {})
+    if isinstance(pending, dict):
+        pending_question = str(pending.get("question") or "").strip()
+        pending_topic = str(pending.get("topic") or "").strip()
+        pending_subtopic = str(pending.get("subtopic") or "").strip()
+        seen = {
+            (
+                str(item.get("topic", "")).strip().lower(),
+                str(item.get("subtopic", "")).strip().lower(),
+                str(item.get("question", "")).strip().lower(),
+            )
+            for item in asked
+        }
+        key = (pending_topic.lower(), pending_subtopic.lower(), pending_question.lower())
+        if (pending_topic or pending_subtopic or pending_question) and key not in seen:
+            asked.append({
+                "turn": pending.get("turn", len(asked)),
+                "topic": pending_topic,
+                "subtopic": pending_subtopic,
+                "question_type": str(pending.get("question_type") or "").strip(),
+                "question": pending_question,
+                "answered": False,
+            })
+
+    return asked[-12:]
+
+
 def _candidate_discussed_project(turns: list[dict[str, Any]], project: str) -> bool:
     if not turns or not project:
         return False
@@ -515,44 +564,97 @@ def _candidate_discussed_project(turns: list[dict[str, Any]], project: str) -> b
 
 
 def _cs_parameter_scores(questions: list[dict[str, Any]], latest_scores: dict[str, Any]) -> list[dict[str, Any]]:
+    """Score each CS parameter based on correctly answered questions.
+
+    Rules:
+    - Communication: independent, simple average across all questions.
+    - Correctness: per-question average, capped proportionally to the fraction of
+      questions with misconceptions (not binary — one wrong answer no longer nukes
+      the entire report).
+    - Depth, Application, Clarity: each question is weighted by its own correctness.
+      Correct answers (>=60): full weight, uncapped.
+      Partial (35-59): weight 0.4, score capped at 60.
+      Wrong (<35): weight 0.1, score capped at 30.
+      This ensures fluent-but-wrong answers contribute almost nothing to these parameters.
+    """
     source = questions or [{"scores": latest_scores}]
-    score_sets = [item.get("scores", {}) for item in source if item.get("scores")]
-    if not score_sets:
+    enriched = [
+        {"scores": item.get("scores") or {}, "misconceptions": item.get("misconceptions") or []}
+        for item in source
+        if item.get("scores")
+    ]
+    if not enriched:
         return []
 
-    def avg_score(key: str) -> int:
-        values = [_score_to_hundred(scores[key]) for scores in score_sets if isinstance(scores.get(key), (int, float))]
-        return int(round(sum(values) / len(values))) if values else 0
+    # ── Communication: fully independent of correctness ───────────────────────
+    comm_vals = [
+        _score_to_hundred(s["scores"]["communication"])
+        for s in enriched
+        if isinstance(s["scores"].get("communication"), (int, float))
+    ]
+    communication = int(round(sum(comm_vals) / len(comm_vals))) if comm_vals else 0
 
-    correctness = avg_score("correctness")
-    correctness_cap = 45 if any(item.get("misconceptions") for item in source) else 100
-    correctness = _cap_score(correctness, correctness_cap)
+    # ── Correctness: per-question average, proportional misconception cap ─────
+    corr_vals = [
+        _score_to_hundred(s["scores"]["correctness"])
+        for s in enriched
+        if isinstance(s["scores"].get("correctness"), (int, float))
+    ]
+    correctness_raw = int(round(sum(corr_vals) / len(corr_vals))) if corr_vals else 0
+
+    wrong_count = sum(
+        1 for s in enriched
+        if s["misconceptions"] or _score_to_hundred(s["scores"].get("correctness", 0)) < 35
+    )
+    wrong_ratio = wrong_count / max(len(enriched), 1)   # 0 → no cap; 1 → capped ~35
+    correctness_cap = int(round(100 - wrong_ratio * 65))
+    correctness = _cap_score(correctness_raw, correctness_cap)
+
+    # ── Correctness-gated scoring for Depth, Application, Clarity ────────────
+    def correctness_weighted_avg(key: str) -> int:
+        weighted_sum = 0.0
+        weight_sum = 0.0
+        for s in enriched:
+            raw = s["scores"].get(key)
+            if not isinstance(raw, (int, float)):
+                continue
+            val = _score_to_hundred(raw)
+            q_corr = _score_to_hundred(s["scores"].get("correctness", 0))
+            if q_corr >= 60:
+                w, cap = 1.0, 100   # correct answer: full credit
+            elif q_corr >= 35:
+                w, cap = 0.4, 60    # partial: reduced weight, capped value
+            else:
+                w, cap = 0.1, 30    # wrong: minimal contribution
+            weighted_sum += min(val, cap) * w
+            weight_sum += w
+        return int(round(weighted_sum / weight_sum)) if weight_sum > 0 else 0
 
     return [
         {
             "name": "Conceptual Clarity",
-            "score": _cap_score(avg_score("clarity"), 70 if correctness < 45 else 100),
-            "note": "Rewards precise definitions in the candidate's own words; clarity is capped when the concept itself is wrong.",
+            "score": correctness_weighted_avg("clarity"),
+            "note": "Rewards precise definitions in the candidate's own words. Only questions where the core concept was answered correctly receive full weight — clear explanations of wrong concepts contribute minimally.",
         },
         {
             "name": "Correctness",
             "score": correctness,
-            "note": "Primary gate for CS rounds. Incorrect definitions or contradictions receive little credit even if the answer is fluent.",
+            "note": "Primary gate for CS rounds. Averaged per question; capped proportionally to the fraction of answers with misconceptions or wrong core concepts — one bad answer no longer collapses the whole score.",
         },
         {
             "name": "Examples & Application",
-            "score": _cap_score(avg_score("application"), 55 if correctness < 45 else 100),
-            "note": "Requires a correct real-system example, query, protocol flow, or design situation tied to the concept.",
+            "score": correctness_weighted_avg("application"),
+            "note": "Requires a real-system example, query, protocol flow, or design situation tied to the concept. Only counts in full when the underlying concept was answered correctly.",
         },
         {
             "name": "Depth of Understanding",
-            "score": _cap_score(avg_score("depth"), 55 if correctness < 45 else 100),
-            "note": "Rewards tradeoffs, edge cases, comparisons, and failure modes; wrong core concepts cap depth.",
+            "score": correctness_weighted_avg("depth"),
+            "note": "Rewards tradeoffs, edge cases, comparisons, and failure modes — but only for correctly understood concepts. Depth demonstrated on a wrong concept receives minimal credit.",
         },
         {
             "name": "Communication",
-            "score": avg_score("communication"),
-            "note": "Measures whether the answer was structured enough for an interviewer to follow without hiding gaps behind buzzwords.",
+            "score": communication,
+            "note": "Measures whether answers were structured and clear enough for an interviewer to follow. Scored independently of correctness.",
         },
     ]
 
@@ -595,10 +697,21 @@ def _dsa_runs_by_question(session: dict[str, Any]) -> dict[int, dict[str, Any]]:
     current_q = int(progress.get("current_question_index", 1) or 1)
     runs = [*(session.get("dsa_question_results") or []), *(session.get("code_runs") or [])]
     best: dict[int, dict[str, Any]] = {}
+    seen_problem_ids: dict[int, str] = {}
     for run in runs:
         if not isinstance(run, dict):
             continue
         q_idx = int(run.get("question_index") or current_q or 1)
+        problem_id = str(run.get("problem_id") or "")
+        # If this problem_id already appeared under a different question index,
+        # the question was advanced without the problem actually changing on screen
+        # (UI desync). Re-use the earlier question's slot to avoid inflating the score.
+        for prior_idx, prior_pid in seen_problem_ids.items():
+            if prior_pid == problem_id and prior_idx != q_idx:
+                q_idx = prior_idx
+                break
+        if problem_id and q_idx not in seen_problem_ids:
+            seen_problem_ids[q_idx] = problem_id
         prior = best.get(q_idx)
         score = float(run.get("overall_score", 0) or 0)
         prior_score = float(prior.get("overall_score", 0) or 0) if prior else -1
@@ -866,8 +979,38 @@ def _avg_turn_scores(turns: list[dict[str, Any]]) -> float:
 
 
 def _avg_question_scores(questions: list[dict[str, Any]]) -> float:
-    values = [_avg_scores_to_hundred(question.get("scores", {})) for question in questions if question.get("scores")]
-    return round(sum(values) / len(values), 1) if values else 0
+    """CS round score: correctness is the primary gate (50% weight).
+    Depth and application only count fully for correctly answered questions.
+    Communication is independent (10% weight).
+    This replaces the old flat-average that let fluent-but-wrong answers inflate the score."""
+    per_question: list[float] = []
+    for q in questions:
+        scores = q.get("scores") or {}
+        if not scores:
+            continue
+        correctness = _score_to_hundred(scores.get("correctness", 0))
+        depth = _score_to_hundred(scores.get("depth", 0))
+        application = _score_to_hundred(scores.get("application", 0))
+        clarity = _score_to_hundred(scores.get("clarity", 0))
+        communication = _score_to_hundred(scores.get("communication", 0))
+
+        # Gate depth, application, clarity by per-question correctness
+        if correctness >= 60:
+            cap = 100
+        elif correctness >= 35:
+            cap = 60
+        else:
+            cap = 25
+
+        q_score = (
+            correctness * 0.50
+            + min(depth, cap) * 0.20
+            + min(application, cap) * 0.15
+            + min(clarity, cap) * 0.05
+            + communication * 0.10          # always uncapped
+        )
+        per_question.append(q_score)
+    return round(sum(per_question) / len(per_question), 1) if per_question else 0
 
 
 def _avg_scores_to_hundred(scores: dict[str, Any]) -> float:
@@ -1025,6 +1168,17 @@ def _topics_asked(session: dict[str, Any], section: dict[str, Any], round_type: 
         for run_problem in session.get("attempted_problems", []) or []:
             topics.extend(run_problem.get("topics", []) or [])
     elif round_type == "cs_fundamentals":
+        for question in section.get("topics_asked", []) or []:
+            if isinstance(question, dict):
+                label = " / ".join(
+                    item
+                    for item in [str(question.get("topic", "")).strip(), str(question.get("subtopic", "")).strip()]
+                    if item
+                )
+                if label:
+                    topics.append(label)
+                elif question.get("question"):
+                    topics.append(str(question["question"]))
         topics.extend(section.get("topics_covered", []) or [])
         topics.extend(section.get("strong_topics", []) or [])
         topics.extend(section.get("weak_topics", []) or [])
@@ -2460,6 +2614,8 @@ def _build_cs_deep_context(session: dict[str, Any], base: dict[str, Any]) -> dic
         "company": session.get("target_company", "Unknown"),
         "role": session.get("job_role", "Software Engineer"),
         "experience_level": session.get("experience_level", "mid"),
+        "topics_asked": (section.get("topics_asked") or [])[:12],
+        "topic_names_asked": (section.get("topic_names_asked") or [])[:8],
         "topics_covered": (cs.get("topics_covered") or [])[:8],
         "strong_topics": (cs.get("strong_topics") or [])[:5],
         "weak_topics": (cs.get("weak_topics") or [])[:5],

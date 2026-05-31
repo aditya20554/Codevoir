@@ -63,6 +63,7 @@ class ChatRequest(BaseModel):
     user_id: str = "local-user"
     mode: Literal["beginner", "intermediate", "advanced", "interview", "production", "hinglish"] = "beginner"
     strict_sources: bool = True
+    generated_context: str = Field(default="", max_length=12000)
 
 
 class ChatResponse(BaseModel):
@@ -83,6 +84,19 @@ class GenerateRequest(BaseModel):
 class GenerateResponse(BaseModel):
     generation_type: str
     output: str
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class FlowchartExpandRequest(BaseModel):
+    node_text: str = Field(min_length=1, max_length=800)
+    parent_context: str = Field(default="", max_length=2400)
+    doc_ids: list[str] = Field(default_factory=list)
+    user_id: str = "local-user"
+    depth: int = Field(default=1, ge=0, le=8)
+
+
+class FlowchartExpandResponse(BaseModel):
+    children: list[dict[str, Any]] = Field(default_factory=list)
     sources: list[dict[str, Any]] = Field(default_factory=list)
 
 

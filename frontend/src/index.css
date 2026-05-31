@@ -4097,7 +4097,7 @@ body:has(.codevoir-dashboard-page) {
   border-radius: 10px;
   background: #f7f7f4;
   padding: 14px 16px;
-  color: #46505f;
+  color: #111827;
 }
 
 .learning-agent-message.is-user {
@@ -4146,4 +4146,3 @@ body:has(.codevoir-dashboard-page) {
   }
 
 }
-

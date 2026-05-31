@@ -33,3 +33,14 @@ Thumbs.db
 # Runtime session store
 backend/data/
 CHANGELOG.docx
+
+backend/data/sessions.db
+backend/data/sessions.db-shm
+backend/data/sessions.db-wal
+
+# Learning agent runtime-generated data (user session data, not source)
+backend/app/data/learning_agent/
+
+# Project report files
+CodeVoir_Project_Report.pdf
+CodeVoir_Project_Report.txt

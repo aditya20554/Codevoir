@@ -1229,20 +1229,24 @@ def _select_problem_excluding(
     exclude_ids: list[Any] | None = None,
 ) -> dict[str, Any]:
     exclude = {str(item) for item in (exclude_ids or []) if item}
-    wanted = {"easy": "Easy", "medium": "Medium", "hard": "Hard"}.get(difficulty.lower(), "Medium")
-    pool = DSA_PROBLEMS
+
+    def _pick(pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        fresh = [p for p in pool if str(p.get("id")) not in exclude]
+        return fresh if fresh else pool
+
     if target_company:
         company_pool = [p for p in DSA_PROBLEMS if target_company in p.get("companies", [])]
         if company_pool:
-            pool = company_pool
-    candidates = [p for p in pool if p.get("difficulty") == wanted] or pool or DSA_PROBLEMS
-    fresh = [p for p in candidates if str(p.get("id")) not in exclude]
-    if fresh:
-        candidates = fresh
-    if target_company:
-        weights = [max(1.0, float(problem.get("company_frequency", {}).get(target_company, 1))) for problem in candidates]
+            candidates = _pick(company_pool)
+            # Company pool exhausted — fall back to full dataset for Q2+
+            if not any(str(p.get("id")) not in exclude for p in company_pool):
+                candidates = _pick(DSA_PROBLEMS)
+        else:
+            candidates = _pick(DSA_PROBLEMS)
+        weights = [max(1.0, float(p.get("company_frequency", {}).get(target_company, 1))) for p in candidates]
         return random.choices(candidates, weights=weights, k=1)[0]
-    return random.choice(candidates)
+
+    return random.choice(_pick(DSA_PROBLEMS))
 
 
 def _maybe_advance_dsa_question(session: dict[str, Any], *, reason: str) -> dict[str, Any]:
@@ -1297,17 +1301,12 @@ def _resolve_company(value: str) -> str:
 
 
 def _select_problem(difficulty: str, target_company: str = "") -> dict[str, Any]:
-    wanted = {"easy": "Easy", "medium": "Medium", "hard": "Hard"}.get(difficulty.lower(), "Medium")
-    pool = DSA_PROBLEMS
     if target_company:
         company_pool = [p for p in DSA_PROBLEMS if target_company in p.get("companies", [])]
-        if company_pool:
-            pool = company_pool
-    candidates = [p for p in pool if p.get("difficulty") == wanted] or pool or DSA_PROBLEMS
-    if target_company:
-        weights = [max(1.0, float(problem.get("company_frequency", {}).get(target_company, 1))) for problem in candidates]
+        candidates = company_pool or DSA_PROBLEMS
+        weights = [max(1.0, float(p.get("company_frequency", {}).get(target_company, 1))) for p in candidates]
         return random.choices(candidates, weights=weights, k=1)[0]
-    return random.choice(candidates)
+    return random.choice(DSA_PROBLEMS)
 
 
 def _opening_prompt(session: dict[str, Any]) -> str:
@@ -1334,25 +1333,21 @@ def _opening_prompt(session: dict[str, Any]) -> str:
 def _cs_opening_question(session: dict[str, Any]) -> str:
     """Generate the very first CS Fundamentals question without running the evaluation/memory nodes."""
     config = session.get("round_config", {})
+    focus = _choose_cs_opening_focus(config, session.get("cs_fundamentals", {}))
     raw_topics = config.get("topics", []) or []
     topics = [
         topic.get("topic", "") if isinstance(topic, dict) else str(topic)
         for topic in raw_topics
         if (topic.get("topic") if isinstance(topic, dict) else str(topic))
     ] or config.get("fallback_topics", ["DBMS", "OOP", "Operating Systems", "Computer Networks"])
-    first_topic = topics[0] if topics else "DBMS"
-
-    first_topic_item = next(
-        (item for item in raw_topics if isinstance(item, dict) and item.get("topic") == first_topic),
-        {},
-    )
-    first_subtopics = first_topic_item.get("subtopics", []) if isinstance(first_topic_item, dict) else []
-    subtopic = str(first_subtopics[0]) if first_subtopics else first_topic
+    first_topic = focus.get("topic") or (topics[0] if topics else "DBMS")
+    subtopic = focus.get("subtopic") or first_topic
     company_text = f" for {session['target_company']}" if session.get("target_company") else ""
     cs_memory = session.setdefault("cs_fundamentals", {})
     cs_memory.update({
         "current_topic": first_topic,
         "topic_plan": topics,
+        "opening_focus_source_urls": focus.get("source_urls", []),
         "pending_question": {
             "topic": first_topic,
             "subtopic": subtopic,
@@ -1369,19 +1364,88 @@ def _cs_opening_question(session: dict[str, Any]) -> str:
             "available_topics": raw_topics or topics,
             "initial_topic": first_topic,
             "initial_subtopic": subtopic,
-            "goal": "open the CS fundamentals round with a natural first question based on the available company/topic context",
+            "selected_company_evidence": {
+                "topic": first_topic,
+                "subtopic": subtopic,
+                "matched_keywords": focus.get("matched_keywords", []),
+                "evidence_count": focus.get("evidence_count", 0),
+                "source_urls": focus.get("source_urls", [])[:4],
+            },
+            "questions_already_asked": _cs_questions_already_asked(cs_memory),
+            "goal": "open with one fresh question from selected_company_evidence; do not default to HTTP/HTTPS unless that exact subtopic was selected",
         }
         question = llm_service.generate(
             "You are a concise CS fundamentals interviewer opening the interview. Ask exactly ONE focused concept question to establish the candidate's baseline. Be direct — no intro, just the question.",
             str(prompt_ctx),
             fallback="",
-            temperature=0.4,
+            temperature=0.65,
             max_tokens=180,
         )
         if question.strip():
-            return question.strip()
+            question_text = question.strip()
+            cs_memory["pending_question"]["question"] = question_text
+            return question_text
 
     return _llm_unavailable_round_message()
+
+
+def _choose_cs_opening_focus(config: dict[str, Any], memory: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Pick a company-backed opening topic/subtopic without always taking the first dataset entry."""
+    used = {
+        (
+            str(item.get("topic", "")).strip().lower(),
+            str(item.get("asked_subtopic") or item.get("subtopic") or "").strip().lower(),
+        )
+        for item in ((memory or {}).get("questions_asked") or [])
+        if isinstance(item, dict)
+    }
+    candidates: list[dict[str, Any]] = []
+    for topic in config.get("topics", []) or []:
+        if not isinstance(topic, dict):
+            continue
+        topic_name = str(topic.get("topic", "") or "").strip()
+        if not topic_name:
+            continue
+        subtopics = [str(item).strip() for item in topic.get("subtopics", []) if str(item).strip()] or [topic_name]
+        evidence_count = int(topic.get("evidence_count") or 0)
+        base_weight = max(1, min(evidence_count, 8))
+        for subtopic in subtopics:
+            if (topic_name.lower(), subtopic.lower()) in used:
+                continue
+            candidates.append({
+                "topic": topic_name,
+                "subtopic": subtopic,
+                "matched_keywords": topic.get("matched_keywords", []) or [],
+                "source_urls": topic.get("source_urls", []) or [],
+                "evidence_count": evidence_count,
+                "weight": base_weight,
+            })
+
+    if candidates:
+        return random.choices(candidates, weights=[item["weight"] for item in candidates], k=1)[0]
+
+    fallback_topics = [str(item).strip() for item in config.get("fallback_topics", []) if str(item).strip()]
+    fallback_topic = random.choice(fallback_topics or ["DBMS", "OOP", "Operating Systems", "Computer Networks"])
+    return {
+        "topic": fallback_topic,
+        "subtopic": fallback_topic,
+        "matched_keywords": [],
+        "source_urls": [],
+        "evidence_count": 0,
+        "weight": 1,
+    }
+
+
+def _cs_questions_already_asked(memory: dict[str, Any]) -> list[str]:
+    questions = [
+        item.get("asked_question") or item.get("question") or ""
+        for item in (memory.get("questions_asked") or [])
+        if isinstance(item, dict)
+    ]
+    pending = memory.get("pending_question", {})
+    if isinstance(pending, dict) and pending.get("question"):
+        questions.append(str(pending["question"]))
+    return [str(question).strip() for question in questions[-12:] if str(question).strip()]
 
 
 def _extract_resume_text(contents: bytes, filename: str) -> str:
@@ -1517,9 +1581,16 @@ async def _next_interview_turn(
         if direct:
             return direct
         if session.get("llm_enabled"):
+            _pre_turn_problem_id = str((session.get("problem") or {}).get("id", ""))
             graph_reply = await _dsa_graph_interview_turn(session, user_text, behavioral_metrics)
             if graph_reply:
                 return graph_reply
+            # If the first call advanced the question (problem changed) but returned
+            # empty reply, do NOT retry — a retry would re-detect "next question"
+            # intent and double-advance (or prematurely end the round).
+            _post_turn_problem_id = str((session.get("problem") or {}).get("id", ""))
+            if _post_turn_problem_id != _pre_turn_problem_id:
+                return f"Let's move on. Take a moment to read the new problem on the left and share your initial approach when ready."
             # Retry once after 1.5s delay (rate limit cooldown)
             await asyncio.sleep(1.5)
             graph_reply = await _dsa_graph_interview_turn(session, user_text, behavioral_metrics)
@@ -3255,9 +3326,21 @@ def _outputs_equal(actual: str, expected: str) -> bool:
     if actual_clean.lower() == expected_clean.lower():
         return True
     try:
-        return json.loads(actual_clean) == json.loads(expected_clean)
+        a_parsed = json.loads(actual_clean)
+        e_parsed = json.loads(expected_clean)
+        return a_parsed == e_parsed
     except Exception:
-        return False
+        pass
+    # Handle case where one side is a JSON-quoted string and the other is bare
+    # e.g. actual='"hello"' (from json.dumps) vs expected='hello'
+    try:
+        a_unquoted = json.loads(actual_clean) if actual_clean.startswith('"') else actual_clean
+        e_unquoted = json.loads(expected_clean) if expected_clean.startswith('"') else expected_clean
+        if str(a_unquoted).strip() == str(e_unquoted).strip():
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _normalize_output_text(value: str) -> str:

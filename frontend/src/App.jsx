@@ -20,11 +20,12 @@ const EL_MODEL = "eleven_turbo_v2_5"   // lowest latency model
 // onAudioReady(audio) is called with the Audio element as soon as it exists,
 // allowing the caller to store it for interrupt support before playback starts.
 async function _elevenLabsTTS(text, onAudioReady) {
+  const safeText = text.length > 4800 ? text.slice(0, 4800) + "..." : text
   const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${EL_VOICE_ID}/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "xi-api-key": EL_API_KEY },
     body: JSON.stringify({
-      text,
+      text: safeText,
       model_id: EL_MODEL,
       voice_settings: { stability: 0.48, similarity_boost: 0.78, style: 0.0, use_speaker_boost: true },
     }),
@@ -119,6 +120,7 @@ export default function App() {
   const [companyRounds, setCompanyRounds] = useState({ company: "", resolved: false, rounds: [] })
   const [companyLoading, setCompanyLoading] = useState(false)
   const [isBusy, setIsBusy] = useState(false)
+  const [isRunning, setIsRunning] = useState(false)
   const [dsaProgress, setDsaProgress] = useState(null)
   const [llmOffline, setLlmOffline] = useState(false)
   const [llmConfigured, setLlmConfigured] = useState(true)
@@ -374,10 +376,13 @@ export default function App() {
     const clean = text.trim()
     if (!clean || !session) return
     if (isBusy) return
-    // Only apply echo filter within 500ms of TTS ending or while TTS is playing.
-    // After that window, candidate speech is always genuine — no false positives.
+    // The echo filter only guards the MICROPHONE against re-submitting the AI's own
+    // TTS audio. Typed text can never be acoustic echo, so only apply it to voice
+    // turns — otherwise a typed answer that shares words with the AI's question (or
+    // any typed message while speakingRef is stuck true) gets silently dropped.
+    const isVoiceTurn = Boolean(behavioralMetrics?.voice_turn || behavioralMetrics?.sent_from_transcript)
     const inEchoWindow = speakingRef.current || (Date.now() - ttsEndedAtRef.current < 500)
-    if (inEchoWindow && isLikelyEcho(clean, lastAiSpokenRef.current)) {
+    if (isVoiceTurn && inEchoWindow && isLikelyEcho(clean, lastAiSpokenRef.current)) {
       setLiveTranscript("")
       return
     }
@@ -479,7 +484,7 @@ export default function App() {
 
   async function runTests() {
     if (!session || !currentProblem) return
-    setIsBusy(true)
+    setIsRunning(true)
     try {
       const reply = await postJson("/api/interview/run-tests", { session_id: session.session_id, code, language, problem_id: currentProblem?.id })
       setCodeResult(reply.result)
@@ -500,7 +505,7 @@ export default function App() {
       setError(detail)
       window.setTimeout(() => setError(""), 8000)
     } finally {
-      setIsBusy(false)
+      setIsRunning(false)
     }
   }
 
@@ -777,24 +782,17 @@ export default function App() {
     recognition.interimResults = true
     recognition.continuous = true
     recognition.maxAlternatives = 1
+    // Push-to-talk: NO silence timers. The candidate decides when the turn ends by
+    // pressing the mic. Auto-stopping on a pause was cutting off long answers and
+    // wiping the transcript, so it is intentionally gone. `finalText` accumulates in
+    // this closure and survives Chrome's internal restarts, so nothing is dropped.
     let finalText = ""
     let latestHeardText = ""
-    let finalSpeechTimer = null
-    let silenceTimer = null
-    const pauseMs = voicePauseMs(activeRound)
-    const stopAfterSpeech = (delayMs = pauseMs) => {
-      if (silenceTimer) window.clearTimeout(silenceTimer)
-      silenceTimer = window.setTimeout(() => {
-        // Don't auto-stop during AI speech — candidate might be waiting to interrupt
-        if (speakingRef.current) return
-        intentionalStopRef.current = false
-        recognition.stop()
-      }, delayMs)
-    }
     recognition.onstart = () => {
       intentionalStopRef.current = false
       setVoiceState("listening")
-      setLiveTranscript("")
+      // Do NOT clear the transcript here — onstart also fires on every internal
+      // restart during a long answer, and clearing would erase what was said so far.
     }
     recognition.onresult = (event) => {
       let interim = ""
@@ -810,17 +808,10 @@ export default function App() {
             currentAudioRef.current = null
             setVoiceState("listening")
           }
-          if (finalSpeechTimer) window.clearTimeout(finalSpeechTimer)
-          finalSpeechTimer = window.setTimeout(() => {
-            if (speakingRef.current) return
-            intentionalStopRef.current = false
-            recognition.stop()
-          }, pauseMs)
         } else interim += chunk
       }
       latestHeardText = `${finalText}${interim}`.trim()
-      setLiveTranscript(latestHeardText)
-      if (latestHeardText) stopAfterSpeech(finalText.trim() ? pauseMs : Math.max(pauseMs, 4500))
+      if (latestHeardText) setLiveTranscript(latestHeardText)
     }
     recognition.onerror = (event) => {
       if (event.error === "not-allowed" || event.error === "service-not-allowed") {
@@ -837,13 +828,23 @@ export default function App() {
       // "no-speech" / "aborted" / "network" are recoverable — onend restarts while active.
     }
     recognition.onend = () => {
-      // Chrome ends recognition on a long pause or ~60s. While the candidate is
-      // still holding the mic, restart immediately (no delay) so capture is seamless.
-      if (autoVoiceRef.current) {
-        try { recognition.start(); return } catch { /* fall through to cleanup */ }
+      // Chrome ends recognition on a long pause or ~60s. While the candidate is still
+      // holding the mic, restart so a long answer is never cut off. Calling start()
+      // immediately after a stop can throw InvalidStateError (engine still resetting),
+      // so retry shortly instead of dropping the capture.
+      if (!autoVoiceRef.current) {
+        recognitionRef.current = null
+        setVoiceState("user_turn")
+        return
       }
-      recognitionRef.current = null
-      setVoiceState("user_turn")
+      try {
+        recognition.start()
+      } catch {
+        window.setTimeout(() => {
+          if (!autoVoiceRef.current) return
+          try { recognition.start() } catch { /* next onend will retry */ }
+        }, 250)
+      }
     }
     recognitionRef.current = recognition
     autoVoiceRef.current = true
@@ -1028,7 +1029,6 @@ export default function App() {
                   </select>
                 </Field>
                 <Field label="Job role"><input value={form.job_role} onChange={(e) => setForm({ ...form, job_role: e.target.value })} /></Field>
-                {form.round_type === "dsa" && <Field label="Difficulty"><select value={form.difficulty} onChange={(e) => setForm({ ...form, difficulty: e.target.value })}><option>easy</option><option>medium</option><option>hard</option></select></Field>}
                 <Field label="Timer minutes"><input type="number" min="10" max="90" value={form.timer_minutes} onChange={(e) => setForm({ ...form, timer_minutes: Number(e.target.value) })} /></Field>
               </div>
               {isProjectRound && <label className="mt-4 grid gap-2 text-sm text-slate-300">
@@ -1141,7 +1141,7 @@ export default function App() {
               <div className="grid gap-2 border-t border-slate-800 p-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <button onClick={runTests} disabled={isBusy} className="inline-flex items-center gap-2 rounded border border-slate-600 bg-slate-800 px-4 py-2 font-semibold text-slate-100 disabled:opacity-50"><Play size={17} /> Run</button>
+                    <button onClick={runTests} disabled={isRunning} className="inline-flex items-center gap-2 rounded border border-slate-600 bg-slate-800 px-4 py-2 font-semibold text-slate-100 disabled:opacity-50"><Play size={17} /> {isRunning ? "Running…" : "Run"}</button>
                     <button onClick={submitCode} disabled={isBusy} className="inline-flex items-center gap-2 rounded border border-cyan-600 bg-cyan-950 px-4 py-2 font-semibold text-cyan-100 disabled:opacity-50"><Send size={17} /> Submit</button>
                   </div>
                   {codeResult && <span className="text-sm text-slate-300">{codeResult.passed_testcases}/{codeResult.total_testcases} tests passed · {codeResult.overall_score}% · {codeResult.language}</span>}
@@ -1175,9 +1175,9 @@ export default function App() {
             {messages.slice(-6).map((m, i) => m.role === "thinking" ? <div key={i} className="flex items-center gap-2 rounded bg-cyan-950/50 p-3 text-sm text-cyan-200 animate-pulse"><span className="inline-block h-2 w-2 rounded-full bg-cyan-400 animate-bounce" />Thinking...</div> : <div key={i} className={`rounded p-3 text-sm ${m.role === "candidate" ? "bg-slate-800" : m.role === "system" ? "border border-cyan-600 bg-cyan-900/30 text-cyan-300 text-xs" : "bg-cyan-950 text-cyan-50"}`}><b>{m.role === "candidate" ? "You" : m.role === "system" ? "↑" : "AI"}:</b> {m.content}{m.degraded && <span className="ml-2 rounded bg-amber-900/60 px-1.5 py-0.5 text-[10px] text-amber-300" title="AI service was temporarily unavailable — this is a pre-built response">offline mode</span>}</div>)}
           </div>
           <div className="border-t border-slate-800 p-3">
-            <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask for clarification, request a hint, or answer..." className="h-24 w-full resize-none rounded border border-slate-700 bg-slate-950 p-3 text-sm outline-none focus:border-cyan-400" />
+            <textarea value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !isBusy && input.trim()) { e.preventDefault(); sendMessage() } }} placeholder="Type your answer or question… (Enter to send, Shift+Enter for newline)" className="h-24 w-full resize-none rounded border border-slate-700 bg-slate-950 p-3 text-sm outline-none focus:border-cyan-400" />
             <div className="mt-2 flex gap-2">
-              <button onClick={() => sendMessage()} disabled={isBusy} className="flex-1 rounded bg-cyan-400 px-3 py-2 font-semibold text-slate-950 disabled:opacity-50">Send</button>
+              <button onClick={() => sendMessage()} disabled={isBusy || !input.trim()} className="flex-1 rounded bg-cyan-400 px-3 py-2 font-semibold text-slate-950 disabled:opacity-50 disabled:cursor-not-allowed">Send</button>
               <button onClick={toggleMic} className={`rounded border px-3 py-2 ${autoVoice || voiceState === "listening" ? "border-red-400 text-red-200" : "border-slate-600"}`} title="Toggle microphone">{autoVoice || voiceState === "listening" ? <Square size={18} /> : <Mic size={18} />}</button>
             </div>
             {liveTranscript && <div className="mt-2 rounded bg-slate-900 p-2 text-xs text-cyan-100">Hearing: {liveTranscript}</div>}
@@ -2625,10 +2625,10 @@ function InterviewWorkspace({ input, setInput, isBusy, sendMessage, toggleMic, a
 
       <div className="border-t border-slate-800/80 p-5">
         <label className="mb-2 block text-sm font-semibold text-slate-300">Your answer</label>
-        <textarea value={input} onChange={(event) => setInput(event.target.value)} placeholder="Answer the interviewer here, or use voice." className="h-36 w-full resize-y rounded border border-slate-700 bg-slate-950 p-4 text-sm text-slate-100 outline-none focus:border-cyan-400" />
+        <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !isBusy && input.trim()) { e.preventDefault(); sendMessage() } }} placeholder="Answer the interviewer here, or use voice. (Enter to send, Shift+Enter for newline)" className="h-36 w-full resize-y rounded border border-slate-700 bg-slate-950 p-4 text-sm text-slate-100 outline-none focus:border-cyan-400" />
         <div className="mt-3 flex gap-3">
           <button onClick={() => sendMessage()} disabled={isBusy || !input.trim()} className="flex-1 rounded bg-cyan-400 px-4 py-3 font-bold text-slate-950 transition hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-50">
-            Send answer
+            {isBusy ? "Sending…" : "Send answer"}
           </button>
           <button onClick={toggleMic} className={`rounded border px-4 py-3 ${autoVoice || voiceState === "listening" ? "border-red-400 bg-red-950 text-red-100" : "border-cyan-600 bg-cyan-950 text-cyan-100"}`} title="Toggle microphone">
             {autoVoice || voiceState === "listening" ? <Square size={18} /> : <Mic size={18} />}
@@ -3791,6 +3791,8 @@ function CSFeedback({ report, onRestart, onBack }) {
   const verdict = ev.final_verdict || {}
   const breakdown = report.round_breakdown || {}
   const integrity = report.integrity || {}
+  const topicsAsked = Array.isArray(breakdown.topics_asked) ? breakdown.topics_asked : []
+  const topicNamesAsked = Array.isArray(breakdown.topic_names_asked) ? breakdown.topic_names_asked : []
 
   return (
     <main className="dashboard-shell min-h-screen text-slate-100 codevoir-dashboard-page">
@@ -3829,11 +3831,11 @@ function CSFeedback({ report, onRestart, onBack }) {
               <img src="/report_illustration.png" alt="Evaluation graph" className="h-full w-full object-cover" />
             </div>
           </div>
-          {breakdown.topics_covered?.length > 0 && (
+          {(topicNamesAsked.length > 0 || breakdown.topics_covered?.length > 0) && (
             <div className="rounded border border-slate-800 bg-slate-900 px-5 py-4 text-sm shrink-0 flex flex-col justify-center">
-              <div className="text-slate-500 text-xs mb-1 font-semibold">Topics covered</div>
+              <div className="text-slate-500 text-xs mb-1 font-semibold">Topics asked</div>
               <div className="flex flex-wrap gap-1 mt-1">
-                {breakdown.topics_covered.map((t) => (
+                {(topicNamesAsked.length ? topicNamesAsked : breakdown.topics_covered).map((t) => (
                   <span key={t} className="rounded bg-cyan-900/40 px-2 py-0.5 text-xs text-cyan-300 font-medium">{t}</span>
                 ))}
               </div>
@@ -3853,6 +3855,25 @@ function CSFeedback({ report, onRestart, onBack }) {
                 <h2 className="mb-4 text-base font-semibold text-slate-100">Core Evaluation Metrics</h2>
                 <div className="grid gap-2 sm:grid-cols-2">
                   {ev.core_metrics.map((m) => <MetricCard key={m.name} metric={m} />)}
+                </div>
+              </div>
+            )}
+
+            {topicsAsked.length > 0 && (
+              <div className="rounded border border-slate-800 bg-slate-900 p-5">
+                <h2 className="mb-4 text-base font-semibold text-slate-100">Topics Asked In Interview</h2>
+                <div className="space-y-3">
+                  {topicsAsked.map((item, i) => (
+                    <div key={`${item.topic || "topic"}-${item.subtopic || "subtopic"}-${i}`} className="rounded border border-slate-800 bg-slate-950 p-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {item.topic && <span className="rounded bg-cyan-900/40 px-2 py-0.5 text-xs font-semibold text-cyan-300">{item.topic}</span>}
+                        {item.subtopic && <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-300">{item.subtopic}</span>}
+                        {item.question_type && <span className="rounded bg-violet-900/40 px-2 py-0.5 text-xs text-violet-300">{item.question_type}</span>}
+                        {item.answered === false && <span className="rounded bg-amber-900/40 px-2 py-0.5 text-xs text-amber-300">unanswered</span>}
+                      </div>
+                      {item.question && <p className="mt-2 text-sm leading-6 text-slate-300">{item.question}</p>}
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
@@ -4709,12 +4730,6 @@ function isLikelyEcho(candidateText, aiText) {
   // If >60% overlap, it's echo. Lowered from 72% to catch partial echoes
   // where AEC suppressed some words but not others
   return overlap / candidateWords.length > 0.6
-}
-
-function voicePauseMs(roundType) {
-  if (roundType === "project_behavioral" || roundType === "combined") return 6500
-  if (roundType === "cs_fundamentals") return 5000
-  return 3500
 }
 
 function chunkSpeechText(text, maxLength = 180) {
