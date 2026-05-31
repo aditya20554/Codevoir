@@ -5,7 +5,10 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from app.orchestration.project_behavioral_llm import evaluate_project_behavioral_with_llm
+from app.orchestration.project_behavioral_llm import (
+    candidate_requested_project_switch,
+    evaluate_project_behavioral_with_llm,
+)
 from app.services.interview_data_service import get_project_behavioral_config
 
 
@@ -37,10 +40,18 @@ def _context_node(state: ProjectBehavioralState) -> ProjectBehavioralState:
     session = state["session"]
     profile = get_project_behavioral_config(session.get("target_company", ""))
     jd_signals = _extract_jd_signals(session.get("job_description", ""))
+
+    # Auto-advance: if the candidate has spent 3+ turns on the same project,
+    # treat this turn as a switch request even without explicit words.
+    previous = session.get("project_behavioral", {})
+    turns_on_current = _turns_on_current_project(previous)
+    force_switch = turns_on_current >= 3 and not candidate_requested_project_switch(state.get("user_text", ""))
+
     selected_project = _detect_candidate_project_choice(
         state.get("user_text", ""),
         session.get("resume_data", {}),
-        session.get("project_behavioral", {}),
+        previous,
+        force_switch=force_switch,
     )
     resume_signals = _extract_resume_signals(session.get("resume_data", {}), jd_signals, selected_project)
     return {**state, "company_profile": profile, "jd_signals": jd_signals, "resume_signals": resume_signals}
@@ -97,7 +108,61 @@ def _strategy_node(state: ProjectBehavioralState) -> ProjectBehavioralState:
 
 def _response_node(state: ProjectBehavioralState) -> ProjectBehavioralState:
     evaluation = state.get("answer_evaluation", {})
-    return {**state, "ai_text": evaluation.get("next_question") or _llm_unavailable_message()}
+    next_question = evaluation.get("next_question") or _llm_unavailable_message()
+    next_question = _enforce_project_anchor(
+        next_question,
+        state.get("user_text", ""),
+        state.get("resume_signals", {}),
+        state.get("session", {}),
+    )
+    return {**state, "ai_text": next_question}
+
+
+def _enforce_project_anchor(
+    next_question: str,
+    user_text: str,
+    resume_signals: dict[str, Any],
+    session: dict[str, Any],
+) -> str:
+    """Keep the interviewer on the project the candidate is actually discussing.
+
+    The LLM sometimes drifts to a different resume project on its own, or fails to
+    move to the new project after a switch request. Both break the round, so we
+    correct the next question deterministically against the resolved active project.
+    """
+    target = _clean_project_choice(resume_signals.get("selected_project") or "")
+    if not target or "your strongest resume project" in target.lower():
+        return next_question
+
+    switching = (
+        candidate_requested_project_switch(user_text)
+        or resume_signals.get("selected_project_source") == "auto_selected"
+    )
+    question_lower = (next_question or "").lower()
+    mentions_target = target.lower() in question_lower
+
+    resume_data = session.get("resume_data", {}) if isinstance(session, dict) else {}
+    projects = resume_data.get("projects", []) if isinstance(resume_data, dict) else []
+    other_names = [
+        _clean_project_choice(str(p.get("name") or "")).lower()
+        for p in projects
+        if _clean_project_choice(str(p.get("name") or "")).lower() not in ("", target.lower())
+    ]
+    mentions_other = any(name and name in question_lower for name in other_names)
+
+    # Drifted to a different named project, or switched but didn't reach the new one.
+    if (not mentions_target and mentions_other) or (switching and not mentions_target):
+        if switching:
+            return (
+                f"Sure, let's move on. Tell me about your {target} project: what problem it "
+                f"solved, what you personally built, and the hardest technical decision you made."
+            )
+        return (
+            f"Let's stay on {target} a bit longer. Go deeper: what was the hardest technical "
+            f"decision you personally made on {target}, what alternative did you reject, and what "
+            f"result did it produce?"
+        )
+    return next_question
 
 
 def _memory_node(state: ProjectBehavioralState) -> ProjectBehavioralState:
@@ -263,19 +328,43 @@ def _extract_resume_signals(
     }
 
 
+def _turns_on_current_project(previous: dict[str, Any]) -> int:
+    """Count consecutive trailing turns that discussed the same project."""
+    turns = (previous or {}).get("turns", [])
+    if not turns:
+        return 0
+    current_name = _clean_project_choice(
+        str((previous.get("candidate_selected_project") or {}).get("name") or "")
+    ).lower()
+    if not current_name:
+        return 0
+    count = 0
+    for turn in reversed(turns):
+        q = _clean_project_choice(str(turn.get("next_question") or "")).lower()
+        if current_name in q or turn.get("project_discussed"):
+            count += 1
+        else:
+            break
+    return count
+
+
 def _detect_candidate_project_choice(
     user_text: str,
     resume_data: dict[str, Any],
     previous: dict[str, Any],
+    force_switch: bool = False,
 ) -> dict[str, Any] | None:
     text = _clip(user_text, 700)
     projects = resume_data.get("projects", []) if isinstance(resume_data, dict) else []
     previous_choice = previous.get("candidate_selected_project") if isinstance(previous, dict) else None
 
-    if _candidate_asks_interviewer_to_choose_project(text):
+    # Explicit candidate request or forced auto-advance after 3 turns → pick a different project
+    requested_switch = candidate_requested_project_switch(text) or _candidate_asks_interviewer_to_choose_project(text)
+    if requested_switch or force_switch:
         chosen_project = _choose_alternative_resume_project(text, projects, previous_choice)
         if chosen_project:
-            return {"name": chosen_project.get("name") or "selected resume project", "source": "auto_selected", "resume_project": chosen_project}
+            source = "auto_selected" if (force_switch and not requested_switch) else "auto_selected"
+            return {"name": chosen_project.get("name") or "selected resume project", "source": source, "resume_project": chosen_project}
 
     explicit_name = _extract_explicit_project_name(text)
     if explicit_name:
@@ -357,7 +446,22 @@ def _best_matching_resume_project(text: str, projects: list[dict[str, Any]], min
 
 def _candidate_asks_interviewer_to_choose_project(user_text: str) -> bool:
     lower = (user_text or "").lower()
-    return bool(lower and re.search(
+    if not lower:
+        return False
+    # Natural phrases the candidate uses to request a project switch
+    natural_switch_phrases = [
+        "move on to another project", "move to another project", "move on to other project",
+        "move to other project", "let's move on", "let's move to another",
+        "asked about my other project", "asked about other project",
+        "talk about another project", "talk about my other project",
+        "switch to another project", "switch to a different project",
+        "different project", "another project", "other projects",
+        "my other projects", "ask about my other", "ask me about other",
+        "let me talk about", "let me discuss another",
+    ]
+    if any(phrase in lower for phrase in natural_switch_phrases):
+        return True
+    return bool(re.search(
         r"\b(?:you|interviewer|ai)\s+(?:can\s+|could\s+|should\s+)?(?:choose|pick|select)\b.*\b(?:project|resume)\b"
         r"|\b(?:choose|pick|select)\s+(?:any\s+)?(?:random\s+|other\s+|different\s+|another\s+)?project\b.*\b(?:resume|for\s+me)\b"
         r"|\bany\s+(?:random\s+|other\s+|different\s+|another\s+)?project\s+from\s+my\s+resume\b",
@@ -397,6 +501,15 @@ def _project_summary(project: dict[str, Any]) -> str:
     for value in project.values():
         parts.extend(str(item) for item in value) if isinstance(value, list) else parts.append(str(value))
     return " ".join(parts)
+
+
+def _observable_result_hits(lower: str) -> list[str]:
+    patterns = [
+        "reduced", "improved", "increased", "decreased", "optimized",
+        "shipped", "deployed", "launched", "saved", "prevented",
+        "cut", "boosted", "eliminated", "automated", "scaled",
+    ]
+    return [p for p in patterns if p in lower]
 
 
 def _evaluate_answer(

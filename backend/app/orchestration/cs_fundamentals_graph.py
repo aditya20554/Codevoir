@@ -35,6 +35,7 @@ def run_cs_fundamentals_turn(
     session["phase"] = result.get("phase", session.get("phase", "cs_fundamentals"))
     session["cs_fundamentals"] = result.get("cs_fundamentals", session.get("cs_fundamentals", {}))
     for area in result.get("weak_areas", []):
+        session.setdefault("weak_areas", [])
         if area not in session["weak_areas"]:
             session["weak_areas"].append(area)
     return result
@@ -83,22 +84,33 @@ def _evaluate_node(state: CSFundamentalsState) -> CSFundamentalsState:
 
 
 def _strategy_node(state: CSFundamentalsState) -> CSFundamentalsState:
+    session = state["session"]
+    memory = session.get("cs_fundamentals", {})
     evaluation = state.get("evaluation", {})
     topic = state.get("current_topic", {})
     topics = state.get("topic_plan", [])
-    next_topic = _topic_by_name(topics, evaluation.get("next_topic")) or topic
-    next_subtopic = evaluation.get("next_subtopic") or _pick_subtopic(next_topic)
+
+    # Honour the LLM's repair flag: if the answer was weak and this is the
+    # first question on this topic, stay on the same topic rather than moving on.
+    should_repair = evaluation.get("should_repair_before_moving_on", False)
+    if should_repair:
+        next_topic = topic
+    else:
+        next_topic = _topic_by_name(topics, evaluation.get("next_topic")) or topic
+
+    next_subtopic = evaluation.get("next_subtopic") or _pick_subtopic(next_topic, memory)
     return {
         **state,
         "phase": "cs_fundamentals",
         "next_topic": next_topic,
         "next_subtopic": next_subtopic,
         "strategy": {
-            "turn": int(state["session"].get("question_count", 0) or 0),
+            "turn": int(session.get("question_count", 0) or 0),
             "question_type": evaluation.get("question_type") or "followup",
             "goal": evaluation.get("next_question_reason") or "continue the CS fundamentals conversation",
             "topic": topic.get("topic", "CS Fundamentals"),
             "intent": evaluation.get("candidate_intent") or "answering",
+            "repairing": should_repair,
         },
     }
 
@@ -155,7 +167,7 @@ def _memory_node(state: CSFundamentalsState) -> CSFundamentalsState:
         "current_topic": next_topic_name,
         "pending_question": {
             "topic": next_topic_name,
-            "subtopic": state.get("next_subtopic") or _pick_subtopic(next_topic),
+            "subtopic": state.get("next_subtopic") or _pick_subtopic(next_topic, previous),
             "question_type": strategy.get("question_type", "followup"),
             "question": state.get("ai_text", ""),
             "turn": turn,
@@ -250,9 +262,17 @@ def _choose_next_topic(topics: list[dict[str, Any]], memory: dict[str, Any]) -> 
     return next((topic for topic in topics if topic.get("topic") not in covered), topics[0])
 
 
-def _pick_subtopic(topic: dict[str, Any]) -> str:
+def _pick_subtopic(topic: dict[str, Any], memory: dict[str, Any] | None = None) -> str:
     subtopics = topic.get("subtopics") or []
-    return str(subtopics[0]) if subtopics else topic.get("topic", "this concept")
+    if not subtopics:
+        return topic.get("topic", "this concept")
+    used = {
+        str(item.get("asked_subtopic") or item.get("subtopic") or "").strip().lower()
+        for item in ((memory or {}).get("questions_asked") or [])
+        if isinstance(item, dict)
+    }
+    unused = [str(item) for item in subtopics if str(item).strip().lower() not in used]
+    return unused[0] if unused else str(subtopics[0])
 
 
 def _merge_topic(existing: list[str], topic: str, include: bool) -> list[str]:

@@ -196,8 +196,13 @@ def _to_candidate_intent(state: DSAState, turn_intent: CandidateTurnIntentLLM) -
         term in state.candidate_explanation.lower()
         for term in (
             "next question", "next problem", "move to the next",
-            "done with this", "finished this problem",
-            "skip this problem", "skip this question",
+            "move on", "move to next", "let's move on", "lets move on",
+            "done with this", "finished this problem", "finished this question",
+            "skip this problem", "skip this question", "skip this",
+            "i give up", "i'm not sure", "im not sure", "not sure about this",
+            "can we skip", "can you skip", "can we move", "can we go to next",
+            "i don't know this", "i dont know this", "don't know the answer",
+            "dont know the answer", "can't solve this", "cannot solve this",
         )
     )
     focus = _focus_for_intent(raw, turn_intent)
@@ -234,6 +239,11 @@ def _focus_for_intent(raw: str, turn_intent: CandidateTurnIntentLLM) -> str:
     if raw == "submitting_code":
         return "Review the submitted code or test result."
     if raw == "change_topic":
+        if turn_intent.intent == "change_topic" and any(
+            phrase in (turn_intent.summary or "").lower()
+            for phrase in ("alternative", "other approach", "different approach", "another way", "logic", "intuition", "trade-off", "tradeoff")
+        ):
+            return "The candidate wants to learn about an alternative approach or the problem's logic. Explain it directly and concisely — name the approach, its complexity, and one trade-off."
         return "Acknowledge the candidate's request and redirect them back to the current problem with a focused question."
     if raw == "idle":
         return "Ask one open question about their current thinking."

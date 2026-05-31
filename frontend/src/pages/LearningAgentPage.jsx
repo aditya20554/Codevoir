@@ -161,6 +161,7 @@ export default function LearningAgentPage({ onBack, userProfile }) {
         user_id: userId,
         mode: responseMode,
         strict_sources: strictSources,
+        generated_context: buildGeneratedContext(generated, workingSourceKey),
       })
       const sources = compactSources(response.sources, 4)
       setLatestSources(sources)
@@ -295,7 +296,7 @@ export default function LearningAgentPage({ onBack, userProfile }) {
               </div> : null}
             </div>
             <div className="p-4">
-              {generated.output ? <GeneratedOutput type={generated.type} output={generated.output} /> : <PremiumEmptyState onGenerate={generate} />}
+              {generated.output ? <GeneratedOutput type={generated.type} output={generated.output} docIds={workingDocIds} userId={userId} /> : <PremiumEmptyState onGenerate={generate} />}
             </div>
           </section>
 
@@ -316,7 +317,7 @@ export default function LearningAgentPage({ onBack, userProfile }) {
         </section>
       </section>
     </main>
-    {presentMode && <PresentModal type={generated.type} output={generated.output} onClose={() => setPresentMode(false)} />}
+    {presentMode && <PresentModal type={generated.type} output={generated.output} docIds={workingDocIds} userId={userId} onClose={() => setPresentMode(false)} />}
     </>
   )
 }
@@ -353,7 +354,7 @@ function AgentProgressStepper({ status, error }) {
   </section>
 }
 
-function PresentModal({ type, output, onClose }) {
+function PresentModal({ type, output, docIds = [], userId = "local-user", onClose }) {
   return <div className="fixed inset-0 z-[80] overflow-y-auto bg-slate-950/95 p-5 backdrop-blur-xl">
     <div className="mx-auto max-w-6xl">
       <div className="sticky top-4 z-10 mb-5 flex items-center justify-between rounded-3xl border border-white/10 bg-slate-950/85 p-4 shadow-2xl backdrop-blur">
@@ -364,7 +365,7 @@ function PresentModal({ type, output, onClose }) {
         <button onClick={onClose} className="grid h-11 w-11 place-items-center rounded-full border border-slate-700 text-slate-200 hover:border-cyan-300"><X size={18} /></button>
       </div>
       <div className="rounded-[32px] border border-cyan-400/15 bg-[radial-gradient(circle_at_top,_rgba(34,211,238,0.14),_transparent_32%),rgba(2,6,23,0.92)] p-5 shadow-[0_30px_90px_rgba(0,0,0,0.35)]">
-        <GeneratedOutput type={type} output={output} />
+        <GeneratedOutput type={type} output={output} docIds={docIds} userId={userId} />
       </div>
     </div>
   </div>
@@ -466,16 +467,15 @@ function MessageBubble({ message }) {
   const isUser = message.role === "user"
   return <div className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
     <div className={`learning-agent-message max-w-[92%] ${isUser ? "is-user" : ""}`}>
-      <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[.16em] text-slate-500">{isUser ? <MessageSquare size={14} /> : <Bot size={14} />}{isUser ? "You" : "CodeVoir Agent"}{message.confidence ? <span>{message.confidence} confidence</span> : null}</div>
-      <div className="whitespace-pre-wrap text-sm leading-6">{message.content}</div>
-      {!isUser && message.sources?.length ? <div className="mt-3 rounded border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs text-slate-500">Sources are shown in the Evidence panel →</div> : null}
+      <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[.16em] text-slate-400">{isUser ? <MessageSquare size={14} /> : <Bot size={14} />}{isUser ? "You" : "CodeVoir Agent"}</div>
+      {isUser ? <div className="whitespace-pre-wrap text-sm leading-6 text-slate-900">{message.content}</div> : <MarkdownContent text={message.content} compact tone="dark" />}
     </div>
   </div>
 }
 
-function GeneratedOutput({ type, output }) {
+function GeneratedOutput({ type, output, docIds = [], userId = "local-user" }) {
   if (type === "flashcards") return <FlashcardGrid output={output} />
-  if (type === "flowchart" || type === "mindmap") return <FlowchartView output={output} />
+  if (type === "flowchart" || type === "mindmap") return <FlowchartView output={output} docIds={docIds} userId={userId} />
   if (type === "notes") return <VisualNotes output={output} />
   if (type === "skill_gap_heatmap") return <HeatmapView output={output} />
   if (type === "source_mock_interview") return <MockInterviewView output={output} />
@@ -676,37 +676,115 @@ function FlashcardGrid({ output }) {
   </div>
 }
 
-function FlowchartView({ output }) {
-  const flowLines = parseFlowchartLines(output)
-  if (!flowLines.length) return <RichMarkdown output={stripMermaid(output).replace(/mind\s*map/gi, "flowchart")} />
+function FlowchartView({ output, docIds = [], userId = "local-user" }) {
+  const flowLines = parseFlowchartNodes(output)
+  const [tree, setTree] = useState(() => flowLines.slice(0, 32))
+  const [expanded, setExpanded] = useState(() => new Set(["0"]))
+  const [loadingBranches, setLoadingBranches] = useState(() => new Set())
+  const [branchError, setBranchError] = useState("")
+  useEffect(() => {
+    setTree(parseFlowchartNodes(output).slice(0, 32))
+    setExpanded(new Set(["0"]))
+    setLoadingBranches(new Set())
+    setBranchError("")
+  }, [output])
+  if (!tree.length) return <RichMarkdown output={stripMermaid(output).replace(/mind\s*map/gi, "flowchart")} />
 
-  const steps = flowLines.slice(0, 32)
+  const expandBranch = async (path, node) => {
+    if (loadingBranches.has(path)) return
+    setExpanded((prev) => new Set(prev).add(path))
+    if (node.lazyLoaded || !docIds.length) return
+    setBranchError("")
+    setLoadingBranches((prev) => new Set(prev).add(path))
+    try {
+      const response = await postJson("/api/learning/flowchart/expand", {
+        node_text: node.text,
+        parent_context: flowPathText(tree, path),
+        doc_ids: docIds,
+        user_id: userId,
+        depth: path.split(".").length,
+      })
+      const children = normalizeFlowChildren(response.children || [])
+      setTree((prev) => updateFlowNodeAtPath(prev, path, (current) => ({
+        ...current,
+        lazyLoaded: true,
+        children: mergeFlowChildren(current.children || [], children),
+      })))
+    } catch (err) {
+      setBranchError(err.message || "Could not expand this branch.")
+    } finally {
+      setLoadingBranches((prev) => {
+        const next = new Set(prev)
+        next.delete(path)
+        return next
+      })
+    }
+  }
+
+  const toggle = (path, node) => {
+    if (!expanded.has(path)) {
+      expandBranch(path, node)
+      return
+    }
+    setExpanded((prev) => {
+      const next = new Set(prev)
+      next.delete(path)
+      return next
+    })
+  }
+  const totalNodes = countFlowNodes(tree)
 
   return <div className="learning-agent-flowchart rounded-[32px] border border-cyan-400/15 bg-[radial-gradient(circle_at_top,_rgba(34,211,238,0.16),_transparent_24%),radial-gradient(circle_at_bottom_right,_rgba(217,70,239,0.12),_transparent_32%),linear-gradient(180deg,rgba(15,23,42,0.98),rgba(2,6,23,1))] p-5 shadow-[0_24px_70px_rgba(5,10,25,0.52)]">
     <div className="mb-5 flex flex-wrap items-center justify-between gap-3 text-xs font-semibold uppercase tracking-[.22em]">
-      <div className="text-cyan-300">Vertical flowchart</div>
-      <div className="text-cyan-200">{steps.length} ordered nodes</div>
+      <div className="text-cyan-300">Expandable flowchart</div>
+      <div className="text-cyan-200">{totalNodes} mapped nodes</div>
     </div>
+    {branchError ? <div className="mb-3 rounded-2xl border border-red-400/30 bg-red-500/10 px-3 py-2 text-sm text-red-100">{branchError}</div> : null}
     <div className="relative overflow-hidden rounded-[30px] border border-white/5 bg-[linear-gradient(135deg,rgba(15,23,42,0.72),rgba(2,6,23,0.90))] p-4 sm:p-6">
       <div className="relative grid gap-5">
-        {steps.map((node, index) => <FlowNode key={`${node.text}-${index}`} node={node} index={index} total={steps.length} />)}
+        {tree.map((node, index) => <FlowNode key={`${node.text}-${index}`} node={node} index={index} total={tree.length} path={`${index}`} expanded={expanded} loadingBranches={loadingBranches} onToggle={toggle} />)}
       </div>
     </div>
   </div>
 }
 
-function FlowNode({ node, index, total }) {
-  const tone = node.depth <= 1 ? "border-cyan-300/30 bg-cyan-400/10" : "border-slate-700 bg-slate-950/82"
-  return <article className={`relative ml-12 rounded-3xl border p-5 shadow-[0_18px_48px_rgba(2,6,23,0.34)] sm:ml-16 ${tone}`}>
+function FlowNode({ node, index, total, path, expanded, loadingBranches, onToggle }) {
+  const children = Array.isArray(node.children) ? node.children : []
+  const isOpen = expanded.has(path)
+  const isLoading = loadingBranches.has(path)
+  return <article className="relative ml-12 rounded-3xl border border-cyan-300/30 bg-cyan-400/10 p-5 shadow-[0_18px_48px_rgba(2,6,23,0.34)] sm:ml-16">
     <div className="learning-agent-flow-node-index absolute -left-[3.55rem] top-5 grid h-11 w-11 place-items-center rounded-2xl border border-cyan-300/35 bg-slate-950 text-sm font-black text-cyan-100 shadow-[0_0_24px_rgba(34,211,238,0.22)] sm:-left-[4.45rem]">
       {String(index + 1).padStart(2, "0")}
     </div>
     {index < total - 1 ? <div className="learning-agent-flow-line absolute -left-[2.18rem] top-16 h-[calc(100%+1.25rem)] w-px bg-cyan-300/35 sm:-left-[3.08rem]" /> : null}
-    <div className="flex flex-wrap items-center gap-2">
-      <span className="learning-agent-flow-step rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-bold uppercase tracking-[.16em] text-slate-300">Step {index + 1}</span>
-    </div>
-    <div className="mt-3 text-base font-bold leading-7 text-white">{node.text}</div>
+    <button type="button" onClick={() => onToggle(path, node)} className="w-full text-left">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="learning-agent-flow-step rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-bold uppercase tracking-[.16em] text-slate-300">Step {index + 1}</span>
+        <span className="inline-flex items-center gap-1 rounded-full border border-cyan-300/20 bg-cyan-300/10 px-2.5 py-1 text-[11px] font-bold text-cyan-100">{isLoading ? <Loader2 size={13} className="animate-spin" /> : <ChevronRight size={13} className={`transition-transform ${isOpen ? "rotate-90" : ""}`} />}{children.length || "more"}</span>
+      </div>
+      <div className="mt-3 text-base font-bold leading-7 text-white">{renderInlineMarkdown(node.text)}</div>
+    </button>
+    {children.length && isOpen ? <div className="mt-4 grid gap-2">
+      {children.map((child, childIndex) => <FlowBranch key={`${child.text || child}-${childIndex}`} node={child} path={`${path}.${childIndex}`} depth={1} expanded={expanded} loadingBranches={loadingBranches} onToggle={onToggle} />)}
+    </div> : null}
   </article>
+}
+
+function FlowBranch({ node, path, depth, expanded, loadingBranches, onToggle }) {
+  const children = Array.isArray(node.children) ? node.children : []
+  const isOpen = expanded.has(path)
+  const isLoading = loadingBranches.has(path)
+  const hasChildren = children.length > 0
+  return <div className={`rounded-2xl border border-white/10 bg-slate-950/55 px-3.5 py-3 ${depth > 1 ? "ml-4" : ""}`}>
+    <button type="button" onClick={() => onToggle(path, node)} className="flex w-full items-start gap-3 text-left">
+      <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${depth > 1 ? "bg-fuchsia-300" : "bg-cyan-300"} shadow-[0_0_14px_rgba(34,211,238,0.55)]`} />
+      <span className="min-w-0 flex-1 text-sm font-semibold leading-6 text-cyan-50">{renderInlineMarkdown(node.text || node)}</span>
+      <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-full border border-white/10 bg-white/5 px-2 py-1 text-[11px] font-bold text-slate-300">{isLoading ? <Loader2 size={12} className="animate-spin" /> : <ChevronRight size={12} className={`transition-transform ${isOpen ? "rotate-90" : ""}`} />}{hasChildren ? children.length : "more"}</span>
+    </button>
+    {hasChildren && isOpen ? <div className="mt-2 grid gap-2 border-l border-cyan-300/15 pl-3">
+      {children.map((child, childIndex) => <FlowBranch key={`${child.text || child}-${childIndex}`} node={child} path={`${path}.${childIndex}`} depth={depth + 1} expanded={expanded} loadingBranches={loadingBranches} onToggle={onToggle} />)}
+    </div> : null}
+  </div>
 }
 
 
@@ -809,9 +887,126 @@ function InterviewTimelineView({ output }) {
 function RichMarkdown({ output }) {
   const sections = parseSections(output)
   if (sections.length > 1) {
-    return <div className="space-y-3">{sections.map((section, index) => <article key={`${section.title}-${index}`} className="rounded-xl border border-slate-800 bg-slate-950 p-4"><h3 className="mb-2 text-base font-bold text-white">{section.title}</h3><div className="whitespace-pre-wrap text-sm leading-6 text-slate-300">{section.body}</div></article>)}</div>
+    return <div className="space-y-3">{sections.map((section, index) => <article key={`${section.title}-${index}`} className="rounded-xl border border-slate-800 bg-slate-950 p-4"><h3 className="mb-2 text-base font-bold text-white">{section.title}</h3><MarkdownContent text={section.body} compact /></article>)}</div>
   }
-  return <div className="max-h-[520px] overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-4 text-sm leading-6 text-slate-200 whitespace-pre-wrap">{output}</div>
+  return <div className="max-h-[520px] overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-4"><MarkdownContent text={output} /></div>
+}
+
+function MarkdownContent({ text = "", compact = false, tone = "light" }) {
+  const blocks = parseMarkdownBlocks(text)
+  if (!blocks.length) return null
+  const isDarkText = tone === "dark"
+  const baseText = isDarkText ? "text-slate-900" : "text-slate-100"
+  const bodyText = isDarkText ? "text-slate-800" : "text-slate-100"
+  const headingText = isDarkText ? "text-slate-950" : "text-white"
+  return <div className={`${compact ? "space-y-2" : "space-y-3"} text-sm leading-6 ${baseText}`}>
+    {blocks.map((block, index) => {
+      if (block.type === "code") return <CodeBlock key={index} language={block.language} code={block.code} />
+      if (block.type === "heading") {
+        const Tag = block.level <= 2 ? "h3" : "h4"
+        return <Tag key={index} className={`${block.level <= 2 ? "text-base" : "text-sm"} font-bold ${headingText}`}>{renderInlineMarkdown(block.text, tone)}</Tag>
+      }
+      if (block.type === "list") {
+        return <ul key={index} className={`space-y-1 pl-5 ${bodyText}`}>
+          {block.items.map((item, itemIndex) => <li key={itemIndex} className="list-disc">{renderInlineMarkdown(item, tone)}</li>)}
+        </ul>
+      }
+      return <p key={index} className={`whitespace-pre-wrap ${bodyText}`}>{renderInlineMarkdown(block.text, tone)}</p>
+    })}
+  </div>
+}
+
+function CodeBlock({ language, code }) {
+  const label = language || "code"
+  return <div className="overflow-hidden rounded-xl border border-slate-700 bg-slate-950 shadow-inner">
+    <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-3 py-2">
+      <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-[.14em] text-cyan-300"><Code2 size={14} />{label}</div>
+    </div>
+    <pre className="max-h-[360px] overflow-auto p-4 text-[13px] leading-6 text-slate-100"><code>{code}</code></pre>
+  </div>
+}
+
+function parseMarkdownBlocks(text = "") {
+  const lines = String(text || "").replace(/\r/g, "").split("\n")
+  const blocks = []
+  let paragraph = []
+  let list = []
+  let code = []
+  let inCode = false
+  let language = ""
+
+  const flushParagraph = () => {
+    const body = paragraph.join("\n").trim()
+    if (body) blocks.push({ type: "paragraph", text: body })
+    paragraph = []
+  }
+  const flushList = () => {
+    if (list.length) blocks.push({ type: "list", items: list })
+    list = []
+  }
+
+  for (const raw of lines) {
+    const fence = raw.match(/^\s*```(\w[\w#+.-]*)?\s*$/)
+    if (fence) {
+      if (inCode) {
+        blocks.push({ type: "code", language, code: code.join("\n").replace(/\s+$/, "") })
+        code = []
+        language = ""
+        inCode = false
+      } else {
+        flushParagraph()
+        flushList()
+        inCode = true
+        language = fence[1] || ""
+      }
+      continue
+    }
+    if (inCode) {
+      code.push(raw)
+      continue
+    }
+
+    const heading = raw.match(/^\s*(#{1,4})\s+(.+?)\s*$/)
+    if (heading) {
+      flushParagraph()
+      flushList()
+      blocks.push({ type: "heading", level: heading[1].length, text: heading[2].trim() })
+      continue
+    }
+
+    const bullet = raw.match(/^\s*[-*•]\s+(.+?)\s*$/)
+    if (bullet) {
+      flushParagraph()
+      list.push(bullet[1])
+      continue
+    }
+
+    if (!raw.trim()) {
+      flushParagraph()
+      flushList()
+      continue
+    }
+    flushList()
+    paragraph.push(raw)
+  }
+  if (inCode) blocks.push({ type: "code", language, code: code.join("\n").replace(/\s+$/, "") })
+  flushParagraph()
+  flushList()
+  return blocks
+}
+
+function renderInlineMarkdown(text = "", tone = "light") {
+  const dark = tone === "dark"
+  const parts = String(text).split(/(`[^`]+`|\*\*[^*]+\*\*)/g).filter((part) => part !== "")
+  return parts.map((part, index) => {
+    if (part.startsWith("`") && part.endsWith("`")) {
+      return <code key={index} className={`rounded px-1.5 py-0.5 text-[0.92em] ${dark ? "bg-slate-200 text-slate-950" : "bg-slate-800 text-cyan-200"}`}>{part.slice(1, -1)}</code>
+    }
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return <strong key={index} className={`font-semibold ${dark ? "text-slate-950" : "text-slate-100"}`}>{part.slice(2, -2)}</strong>
+    }
+    return part
+  })
 }
 
 function CompactSourceList({ sources = [], empty, evidence = false }) {
@@ -983,12 +1178,91 @@ function formatFlashcardAnswer(text = "") {
 }
 
 function parseFlowchartLines(output = "") {
+  return parseFlowchartItems(output).slice(0, 28)
+}
+
+function parseFlowchartItems(output = "") {
   const treePart = stripMermaid(output)
   return treePart.split("\n").map((line) => {
     const match = line.match(/^(\s*)([-*•]|\d+\.)\s+(.*)$/)
     if (!match) return null
     return { depth: Math.floor((match[1] || "").length / 2), text: normalizeFlowchartText(match[3]) }
-  }).filter(Boolean).slice(0, 28)
+  }).filter((item) => item && item.text)
+}
+
+function parseFlowchartNodes(output = "") {
+  const items = parseFlowchartItems(output)
+  const roots = []
+  const stack = []
+
+  for (const item of items) {
+    const node = { text: item.text, children: [], lazyLoaded: false }
+    if (!roots.length || item.depth <= 0) {
+      roots.push(node)
+      stack.length = 0
+      stack[0] = node
+      continue
+    }
+
+    let parentDepth = Math.max(0, item.depth - 1)
+    while (parentDepth > 0 && !stack[parentDepth]) parentDepth -= 1
+    const parent = stack[parentDepth] || roots[roots.length - 1]
+    parent.children.push(node)
+    stack[item.depth] = node
+    stack.length = item.depth + 1
+  }
+
+  if (roots.length <= 1 && items.length > 1) {
+    return items.map((item) => ({ text: item.text, children: [], lazyLoaded: false })).slice(0, 28)
+  }
+  return roots.slice(0, 12)
+}
+
+function countFlowNodes(nodes = []) {
+  return nodes.reduce((total, node) => total + 1 + countFlowNodes(node.children || []), 0)
+}
+
+function normalizeFlowChildren(children = []) {
+  return (children || []).map((child) => ({
+    text: normalizeFlowchartText(child.text || String(child || "")),
+    children: normalizeFlowChildren(child.children || []),
+    lazyLoaded: false,
+  })).filter((child) => child.text)
+}
+
+function updateFlowNodeAtPath(nodes = [], path = "", updater) {
+  const parts = path.split(".").map((part) => Number(part)).filter((part) => Number.isInteger(part))
+  if (!parts.length) return nodes
+  return nodes.map((node, index) => {
+    if (index !== parts[0]) return node
+    if (parts.length === 1) return updater(node)
+    return { ...node, children: updateFlowNodeAtPath(node.children || [], parts.slice(1).join("."), updater) }
+  })
+}
+
+function mergeFlowChildren(existing = [], incoming = []) {
+  const seen = new Set(existing.map((child) => normalizeFlowchartText(child.text || "").toLowerCase()))
+  const merged = [...existing]
+  for (const child of incoming) {
+    const key = normalizeFlowchartText(child.text || "").toLowerCase()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    merged.push(child)
+  }
+  return merged
+}
+
+function flowPathText(nodes = [], path = "") {
+  const parts = path.split(".").map((part) => Number(part)).filter((part) => Number.isInteger(part))
+  const labels = []
+  let current = nodes
+  for (const part of parts) {
+    const node = current?.[part]
+    if (!node) break
+    labels.push(node.text)
+    current = node.children || []
+  }
+  return labels.join(" > ")
 }
 
 function extractFlowchartTitle(output = "") {
@@ -1089,6 +1363,13 @@ function compactSources(sources = [], limit = 4) {
     }
   }
   return grouped.slice(0, limit)
+}
+
+function buildGeneratedContext(generated, workingSourceKey) {
+  if (!generated?.output || !generated?.type) return ""
+  if (generated.sourceKey && generated.sourceKey !== workingSourceKey) return ""
+  const title = labelFor(generated.type)
+  return `Current ${title}\n\n${generated.output}`.slice(0, 12000)
 }
 
 function markdownExport(generated, workingSources = []) {

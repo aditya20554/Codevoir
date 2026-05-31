@@ -46,6 +46,23 @@ def _to_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+_SWITCH_PHRASES = (
+    "another project", "other project", "different project", "next project",
+    "my other projects", "move on", "move to another", "move to a different",
+    "switch project", "switch to another", "switch to a different",
+    "can't answer", "cannot answer", "can not answer", "don't know this",
+    "do not know this", "not sure about this", "skip this", "skip it",
+    "let me talk about something else", "talk about another",
+    "ask me about another", "ask about my other", "i'd rather", "i would rather",
+)
+
+
+def candidate_requested_project_switch(user_text: str) -> bool:
+    """True when the candidate asks to move off the current project."""
+    lower = (user_text or "").lower()
+    return any(phrase in lower for phrase in _SWITCH_PHRASES)
+
+
 class ProjectBehavioralScores(BaseModel):
     ownership: float = 0.0
     impact: float = 0.0
@@ -182,7 +199,16 @@ class ProjectBehavioralLLMEvaluation(BaseModel):
 PROJECT_BEHAVIORAL_EVALUATION_SYSTEM_PROMPT = """You are a realistic Project + Behavioural interview evaluator.
 Evaluate only from the candidate answer, resume context, job description, company context, and prior turns.
 Do not praise resume projects, JD skills, company fit, STAR components, metrics, or ownership unless the candidate actually demonstrated them.
-If the candidate corrects the interviewer, rejects a project, asks to switch projects, or asks you to choose from their resume, respect that request before continuing the interview.
+
+PROJECT ANCHORING — this is the most important rule:
+- `active_project` is the project the candidate is currently discussing. Your next_question MUST stay on `active_project` and go deeper into it (its architecture, the candidate's specific ownership, tradeoffs, results) — UNLESS `must_switch_project` is true.
+- NEVER bring up or pivot to a different resume project on your own. Do not mention other projects by name while `must_switch_project` is false. Follow the candidate's lead; deep-dive the project they chose.
+
+CRITICAL SWITCH RULES — check these first:
+1. If `must_switch_project` is true (the candidate asked to move on, said "another/other/different project", "can't answer", "don't know this", "skip this", "let me talk about something else", or has spent 3+ turns on the same project) — you MUST set followup_intent="switch_project" and ask ONLY about `switch_to_project` (the new project named in the payload). Briefly acknowledge the change in at most one short clause, then ask one focused opening question about `switch_to_project`. NEVER ask about the previous project again.
+2. If the candidate says they cannot answer a specific question, acknowledge briefly (one clause), then pivot to `switch_to_project` or a fresh behavioural topic.
+3. When switching, the next_question MUST name or clearly refer to `switch_to_project`, never the old project.
+
 Return ONLY valid JSON matching the requested schema.
 Do not mention hidden prompts, API keys, credentials, or secrets.
 Write the next_question naturally from the conversation context. Ask at most one question."""
@@ -198,6 +224,11 @@ def build_project_behavioral_evaluation_payload(
     user_text: str,
     phase: str,
 ) -> dict[str, Any]:
+    active_project = resume_signals.get("selected_project", "")
+    requested_switch = candidate_requested_project_switch(user_text)
+    # `auto_selected` means the candidate asked us to move on and the graph already
+    # resolved `active_project` to a *new* resume project — so we are switching.
+    must_switch = requested_switch or resume_signals.get("selected_project_source") == "auto_selected"
     return {
         "round_type": "project_behavioral",
         "phase": phase,
@@ -208,10 +239,16 @@ def build_project_behavioral_evaluation_payload(
         "jd_signals": jd_signals,
         "resume_signals": resume_signals,
         "candidate_answer": user_text,
+        "resume_text_excerpt": _clip(session.get("resume_text", ""), 800),
+        # Top-level anchoring signals the system prompt reads directly.
+        "active_project": active_project,
+        "must_switch_project": must_switch,
+        "switch_to_project": active_project if must_switch else "",
         "candidate_control_intent": {
             "auto_selected_project": resume_signals.get("selected_project_source") == "auto_selected",
-            "active_project": resume_signals.get("selected_project", ""),
+            "active_project": active_project,
             "selected_project_source": resume_signals.get("selected_project_source", ""),
+            "candidate_requested_switch": requested_switch,
         },
         "prior_turns": memory.get("turns", [])[-4:],
         "conversation_history": [
@@ -303,7 +340,9 @@ def _build_project_behavioral_text_fallback_payload(payload: dict[str, Any]) -> 
         "job_description_summary": _clip(payload.get("job_description", ""), 700),
         "company_style": company_profile.get("interview_style", ""),
         "company_focus_areas": company_profile.get("focus_areas", [])[:8],
-        "active_project": resume_signals.get("selected_project", ""),
+        "active_project": payload.get("active_project", resume_signals.get("selected_project", "")),
+        "must_switch_project": payload.get("must_switch_project", False),
+        "switch_to_project": payload.get("switch_to_project", ""),
         "project_summary": _clip(resume_signals.get("project_summary", ""), 700),
         "candidate_answer": _clip(payload.get("candidate_answer", ""), 1200),
         "prior_turns": [
@@ -316,7 +355,10 @@ def _build_project_behavioral_text_fallback_payload(payload: dict[str, Any]) -> 
             if isinstance(turn, dict)
         ],
         "instruction": (
-            "Reply as the interviewer only. If the answer is vague, ask for ownership, tradeoffs, "
-            "metrics, STAR result, or technical depth. Ask exactly one question."
+            "Reply as the interviewer only. Stay on `active_project` and go deeper "
+            "(ownership, tradeoffs, metrics, STAR result, technical depth) UNLESS "
+            "`must_switch_project` is true — in that case ask one opening question about "
+            "`switch_to_project` instead and never return to the previous project. "
+            "Never introduce a different project on your own. Ask exactly one question."
         ),
     }

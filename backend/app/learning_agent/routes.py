@@ -14,6 +14,8 @@ from app.learning_agent.loaders.url_loader import load_url
 from app.learning_agent.schemas import (
     ChatRequest,
     ChatResponse,
+    FlowchartExpandRequest,
+    FlowchartExpandResponse,
     GenerateRequest,
     GenerateResponse,
     GithubSourceRequest,
@@ -27,6 +29,7 @@ from app.learning_agent.schemas import (
 )
 from app.learning_agent.services.generator import (
     generate_material,
+    generate_flowchart_branch,
     generate_opportunity_prep,
     generate_session_plan,
     generate_source_mock_interview,
@@ -138,6 +141,7 @@ def chat(payload: ChatRequest) -> dict[str, Any]:
         user_id=payload.user_id,
         mode=payload.mode,
         strict_sources=payload.strict_sources,
+        generated_context=payload.generated_context,
     )
 
 
@@ -151,6 +155,17 @@ def generate(payload: GenerateRequest) -> dict[str, Any]:
         extra_context=payload.extra_context,
     )
     return {"generation_type": payload.generation_type, "output": result["output"], "sources": result.get("sources", [])}
+
+
+@router.post("/flowchart/expand", response_model=FlowchartExpandResponse)
+def expand_flowchart(payload: FlowchartExpandRequest) -> dict[str, Any]:
+    return generate_flowchart_branch(
+        node_text=payload.node_text,
+        parent_context=payload.parent_context,
+        doc_ids=payload.doc_ids,
+        user_id=payload.user_id,
+        depth=payload.depth,
+    )
 
 
 @router.post("/from-session/{session_id}", response_model=GenerateResponse)
