@@ -1063,7 +1063,7 @@ body:has(.codevoir-dashboard-page) {
   text-transform: uppercase !important;
   letter-spacing: 0.15em !important;
   color: #0a66c2 !important; /* Vibrant LinkedIn Blue */
-  margin-bottom: -28px !important;
+  margin-bottom: -12px !important;
 }
 
 .codevoir-welcome-page h1 {

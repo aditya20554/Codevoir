@@ -1202,22 +1202,21 @@ function WelcomePage({ error, onAuthenticate, onLearning }) {
       </header>
 
       {error && <div className="fixed left-1/2 top-4 z-30 max-w-xl -translate-x-1/2 rounded border border-red-300 bg-red-950 px-4 py-3 text-sm text-red-100">{error}</div>}
-      <section className="relative z-10 mx-auto grid min-h-screen max-w-7xl gap-10 px-6 pb-10 pt-24 lg:grid-cols-[minmax(0,.95fr)_minmax(360px,.65fr)] lg:items-center">
-        <motion.div className="grid max-w-3xl gap-6" initial={{ opacity: 0, y: 18 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.55 }}>
+      <section className="relative z-10 mx-auto grid max-w-7xl gap-8 px-6 pb-4 pt-4 lg:grid-cols-[minmax(0,.95fr)_minmax(360px,.65fr)] lg:items-center" style={{ marginTop: '74px', minHeight: 'calc(100vh - 74px)' }}>
+        <motion.div className="grid max-w-3xl gap-4" initial={{ opacity: 0, y: 18 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.55 }}>
           <p className="welcome-greeting">Welcome to</p>
-          <h1 className="font-display text-6xl font-semibold leading-[1.02] tracking-normal text-white md:text-8xl">
+          <h1 className="font-display text-5xl font-semibold leading-[1.02] tracking-normal text-white md:text-7xl">
             <span className="welcome-title-brand">CodeVoir</span>
             <span className="block text-amber-300">Interview Arena</span>
           </h1>
-          <p className="max-w-2xl text-lg leading-8 text-slate-300">Practice, learn, revise, and get discovered—all in one place. CodeVoir transforms complex documentation into interview-ready knowledge, generates intelligent revision resources, delivers company-focused interview preparation, and connects you with opportunities aligned to your skills and aspirations.</p>
-          <div className="grid max-w-2xl gap-4 sm:grid-cols-3">
+          <p className="max-w-2xl text-sm sm:text-base leading-relaxed text-slate-300">Practice, learn, revise, and get discovered—all in one place. CodeVoir transforms complex documentation into interview-ready knowledge, generates intelligent revision resources, delivers company-focused interview preparation, and connects you with opportunities aligned to your skills and aspirations.</p>
+          <div className="grid max-w-2xl gap-3 sm:grid-cols-3">
             <WelcomeStat icon={<Code2 size={20} />} label="AI interview rounds" value="DSA, CS, projects" iconBg="icon-bg-blue" />
             <WelcomeStat icon={<Zap size={20} />} label="Opportunities" value="Upskill and apply" iconBg="icon-bg-green" />
-            <WelcomeStat icon={<FileText size={20} />} label="Simplified learning" value="Upload and study" iconBg="icon-bg-purple" />
             <WelcomeStat icon={<Brain size={20} />} label="AI Learning Agent" value="Source-grounded prep" iconBg="icon-bg-blue" onClick={onLearning} />
           </div>
 
-          <div className="welcome-trust-badge">
+          <div className="welcome-trust-badge" style={{ marginTop: '16px', padding: '8px 16px' }}>
             <div className="trust-col">
               <ShieldCheck size={18} className="trust-icon" />
               <div className="trust-text">
@@ -1244,11 +1243,11 @@ function WelcomePage({ error, onAuthenticate, onLearning }) {
           </div>
         </motion.div>
 
-        <motion.div className="welcome-auth-stack" initial={{ opacity: 0, y: 18 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.12, duration: 0.55 }}>
-          <div className="welcome-logo-stage">
+        <motion.div className="welcome-auth-stack" style={{ gap: '12px' }} initial={{ opacity: 0, y: 18 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.12, duration: 0.55 }}>
+          <div className="welcome-logo-stage" style={{ minHeight: '280px', height: '280px', transform: 'scale(0.75)', transformOrigin: 'center center', marginBottom: '-15px' }}>
             <OrbitingLogoSystem stats={defaultDashboard.stats} />
           </div>
-          <section className="welcome-signin-panel">
+          <section className="welcome-signin-panel" style={{ marginTop: '0px' }}>
             <h3 className="welcome-panel-title">Elevate your interviews</h3>
             <p className="welcome-panel-subtitle">Access your personalized preparation space.</p>
             <button type="button" onClick={onAuthenticate} className="welcome-signin-btn">
@@ -1992,16 +1991,7 @@ function DashboardHero({ displayName, stats, completed, onStart, onOpportunities
           </div>
           <div className="dashboard-action-card">
             <img 
-              src="/minimal_docs.png" 
-              alt="Documentation Assistant" 
-              className="dashboard-action-img" 
-              style={{ objectFit: 'contain', padding: '16px 16px 0 16px' }}
-            />
-            <button onClick={onDocsAssistant} className="dashboard-secondary-action"><FileText size={17} /> Documentation Assistant</button>
-          </div>
-          <div className="dashboard-action-card">
-            <img 
-              src="/minimal_docs.png" 
+              src="/minimal_learning.png" 
               alt="AI Learning Agent" 
               className="dashboard-action-img" 
               style={{ objectFit: 'contain', padding: '16px 16px 0 16px' }}

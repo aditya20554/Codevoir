@@ -252,16 +252,26 @@ export default function LearningAgentPage({ onBack, userProfile }) {
     <>
     <main className="learning-agent-shell min-h-screen">
       <section className="learning-agent-topbar">
-        <div className="learning-agent-topbar-inner mx-auto flex max-w-7xl items-center justify-center gap-4 px-2 py-2">
-          <div className="flex items-center gap-3">
-            <button onClick={onBack} className="learning-agent-back" title="Back to dashboard"><ArrowLeft size={19} /></button>
-            <div>
-              <div className="learning-agent-kicker"><Brain size={13} /> AI Learning Agent</div>
-              <h1 className="font-display text-base font-bold tracking-normal">Source-based learning workbench</h1>
-            </div>
-          </div>
+        <div className="mx-auto flex items-center px-2 py-3" style={{ width: 'min(calc(100% - 80px), 1745px)', maxWidth: '1745px' }}>
+          <button 
+            onClick={onBack} 
+            className="inline-flex items-center gap-2.5 rounded border border-sky-400/40 bg-sky-400/15 px-4 py-2 text-sm font-bold text-sky-100 hover:border-sky-300 hover:bg-sky-400/25 transition-all duration-150 shadow-[0_0_24px_rgba(56,189,248,.2)]" 
+            title="Back to dashboard"
+          >
+            <ArrowLeft size={16} />
+            <span>Back to dashboard</span>
+          </button>
         </div>
       </section>
+
+      <div className="mx-auto px-2 pt-8 pb-3 text-left" style={{ width: 'min(calc(100% - 80px), 1745px)', maxWidth: '1745px' }}>
+        <div className="learning-agent-kicker" style={{ fontSize: '18px', letterSpacing: '0.18em', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 'bold' }}>
+          <Brain size={20} /> <span>AI LEARNING AGENT</span>
+        </div>
+        <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-800 mt-2">
+          Source-based learning workbench
+        </h1>
+      </div>
 
       <section className="learning-agent-layout mx-auto grid gap-3 px-2 py-4 xl:grid-cols-[300px_minmax(0,1fr)]">
         <aside className="grid content-start gap-4">
