@@ -574,6 +574,73 @@ class TestCodeSubmission:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# SCENARIO 7b — Execution weighting in the turn score
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestExecutionWeighting:
+    def test_no_run_means_no_execution_signal(self):
+        from app.dsa.nodes.evaluation import _execution_score
+        state = _base_state(trigger="code_submit", latest_code_run={})
+        score, has = _execution_score(state)
+        assert has is False
+        assert score == 0.0
+
+    def test_full_pass_gives_full_execution_score(self):
+        from app.dsa.nodes.evaluation import _execution_score
+        state = _base_state(
+            trigger="code_submit",
+            latest_code_run={"passed_testcases": 5, "total_testcases": 5},
+        )
+        score, has = _execution_score(state)
+        assert has is True
+        assert score == 1.0
+
+    def test_partial_pass_is_proportional(self):
+        from app.dsa.nodes.evaluation import _execution_score
+        state = _base_state(
+            trigger="code_submit",
+            latest_code_run={"passed_testcases": 2, "total_testcases": 5},
+        )
+        score, has = _execution_score(state)
+        assert has is True
+        assert score == pytest.approx(0.4)
+
+    def test_stale_run_ignored_on_message_turn(self):
+        """latest_code_run persists across turns; a non-submit turn must not reuse it."""
+        from app.dsa.nodes.evaluation import _execution_score
+        state = _base_state(
+            trigger="message",
+            latest_code_run={"passed_testcases": 5, "total_testcases": 5},
+        )
+        score, has = _execution_score(state)
+        assert has is False
+
+    def test_failing_tests_lower_weighted_total(self):
+        """A submit that passes 0/5 must score lower than one that passes 5/5,
+        all else equal."""
+        from app.dsa.nodes.evaluation import eval_aggregator
+        # Build two identical states differing only in test pass rate.
+        def _state(passed: int) -> DSAState:
+            return _base_state(
+                trigger="code_submit",
+                approach=ApproachProfile(approach_quality_score=0.8),
+                implementation=ImplementationQuality(
+                    compilation_success=True,
+                    readability_score=0.8,
+                    naming_quality=0.8,
+                    modular_score=0.8,
+                ),
+                latest_code_run={"passed_testcases": passed, "total_testcases": 5},
+            )
+
+        all_pass = eval_aggregator(_state(5))["turn_score"]
+        none_pass = eval_aggregator(_state(0))["turn_score"]
+        assert all_pass.execution == 1.0
+        assert none_pass.execution == 0.0
+        assert all_pass.weighted_total > none_pass.weighted_total
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # SCENARIO 8 — Anti-loop / probe diversity
 # ──────────────────────────────────────────────────────────────────────────────
 

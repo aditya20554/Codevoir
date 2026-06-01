@@ -185,6 +185,7 @@ def _memory_node(state: ProjectBehavioralState) -> ProjectBehavioralState:
             "evidence": evaluation.get("evidence", []),
             "strengths": evaluation.get("strengths", []),
             "weak_areas": evaluation.get("weak_areas", []),
+            "unverified_claims": evaluation.get("unverified_claims", []),
             "star_components": evaluation.get("star_components", {}),
             "project_discussed": evaluation.get("project_discussed", False),
             "followup_intent": strategy.get("followup_intent", ""),
@@ -274,6 +275,7 @@ def _llm_unavailable_evaluation(resume_signals: dict[str, Any]) -> dict[str, Any
         "star_components": {},
         "exaggeration_risk": False,
         "accountability_gap": False,
+        "unverified_claims": [],
         "followup_intent": "llm_unavailable",
         "next_question": _llm_unavailable_message(),
         "next_question_reason": "LLM unavailable.",
@@ -671,6 +673,7 @@ def _evaluate_answer(
         },
         "exaggeration_risk": credibility_risk,
         "accountability_gap": accountability_gap,
+        "unverified_claims": (vague_superlatives + (unsupported_claims if not has_metric else []))[:5],
         "followup_intent": _fallback_followup_intent(flags, technical_terms, has_metric, has_observable_result),
         "next_question": next_question,
         "next_question_reason": "Local project interview fallback generated a grounded follow-up.",
@@ -743,13 +746,47 @@ def _ground_project_behavioral_score(
         current_question = str(prior_turns[-1].get("next_question") or "")
     alignment = _project_answer_alignment_score(text, current_question, phase)
 
+    # Verifiable-specificity gate. The alignment heuristic above rewards keyword
+    # coverage, so a fluent, buzzword-dense answer can satisfy it without ever
+    # actually answering the prompt — and a generous LLM may still hand out high
+    # raw scores. When the interviewer asked for measurable or technical evidence,
+    # require a concrete *quantified* result before a turn can enter the strong
+    # band (80-100). Behavioural/STAR turns are exempt (they often have no metric).
+    q_lower = (current_question or "").lower()
+    asks_for_evidence = (
+        phase != "behavioural_star"
+        and "star" not in q_lower
+        and (
+            not current_question
+            or any(k in q_lower for k in (
+                "measurable", "observable", "impact", "metric", "result",
+                "technical decision", "tradeoff", "trade-off", "optimi", "scale",
+                "10x", "redesign", "hardest", "decision", "built", "own",
+            ))
+        )
+    )
+    has_quantified_metric = bool(re.search(
+        r"\b\d+(?:\.\d+)?\s*%|\b\d+\s*percent\b|\b\d+(?:\.\d+)?\s*x\b|\b\d+\+|"
+        r"\b\d+(?:\.\d+)?\s*(?:ms|sec|secs|seconds|minutes|hours|users|requests|rps|qps|"
+        r"gb|mb|million|billion|apis|features|tests|people|days|weeks|engineers?)\b",
+        text.lower(),
+    ))
+    evidence_gated = asks_for_evidence and not has_quantified_metric
+
+    # Truthfulness signals: how verifiable the candidate's claims are. `authenticity`
+    # is the LLM's verifiability score (0-10); `unverified_claims` are statements it
+    # could not corroborate against the resume or prior turns.
+    authenticity = _score_to_ten(scores.get("authenticity"))
+    unverified_claims = [str(c).strip() for c in (evaluation.get("unverified_claims") or []) if str(c).strip()]
+
     weighted = (
-        _score_to_ten(scores.get("ownership")) * 0.20
-        + _score_to_ten(scores.get("technical_depth")) * 0.20
-        + _score_to_ten(scores.get("impact")) * 0.18
-        + _score_to_ten(scores.get("star_completeness")) * 0.16
-        + _score_to_ten(scores.get("context_alignment")) * 0.16
-        + _score_to_ten(scores.get("communication", scores.get("specificity"))) * 0.10
+        _score_to_ten(scores.get("ownership")) * 0.18
+        + _score_to_ten(scores.get("technical_depth")) * 0.17
+        + _score_to_ten(scores.get("impact")) * 0.15
+        + _score_to_ten(scores.get("star_completeness")) * 0.13
+        + _score_to_ten(scores.get("context_alignment")) * 0.13
+        + _score_to_ten(scores.get("communication", scores.get("specificity"))) * 0.09
+        + authenticity * 0.15
     )
     question_score = min(weighted, alignment)
 
@@ -760,14 +797,32 @@ def _ground_project_behavioral_score(
     elif len(words) < 35:
         question_score = min(question_score, 4)
 
+    # No verifiable quantified result for an evidence-seeking question → keep the
+    # turn out of the strong band regardless of fluency or LLM generosity.
+    if evidence_gated:
+        question_score = min(question_score, 6.0)
+
+    # Truthfulness gate: claims that could not be verified against the resume or
+    # prior turns cap the turn hard — a confident but unsubstantiated answer must
+    # not score like a truthful one. Low LLM authenticity does the same.
+    if unverified_claims:
+        truth_cap = 5.0 if len(unverified_claims) == 1 else 3.0
+        question_score = min(question_score, truth_cap)
+    if authenticity and authenticity < 4:
+        question_score = min(question_score, authenticity)
+
     if alignment <= 1:
         cap = 0
     elif alignment <= 3:
         cap = 3
     elif alignment <= 5:
         cap = 5
+    elif evidence_gated:
+        cap = 6
     else:
         cap = 10
+    if unverified_claims:
+        cap = min(cap, 5 if len(unverified_claims) == 1 else 3)
 
     if cap < 10:
         for key, value in list(scores.items()):
@@ -781,8 +836,16 @@ def _ground_project_behavioral_score(
         flags.append("Answer did not directly satisfy the interviewer question, so this turn receives little or no credit.")
     elif question_score <= 5:
         flags.append("Answer partially addressed the question but missed expected evidence such as ownership, tradeoffs, result, or STAR detail.")
+    if evidence_gated:
+        flags.append("The question asked for measurable or technical evidence, but no verifiable quantified result was given; the score is capped until impact is quantified.")
+    if unverified_claims:
+        flags.append(
+            "Unverified claims detected — these were not supported by your resume or earlier answers: "
+            + "; ".join(unverified_claims[:3])
+            + ". State only what you can substantiate."
+        )
 
-    return {**evaluation, "scores": scores, "flags": _dedupe(flags)}
+    return {**evaluation, "scores": scores, "flags": _dedupe(flags), "unverified_claims": unverified_claims}
 
 
 def _score_to_ten(value: Any) -> float:

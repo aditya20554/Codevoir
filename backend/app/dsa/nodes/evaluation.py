@@ -58,6 +58,39 @@ _SYS_DEBUG = """You are assessing debugging quality. Return JSON with: time_to_f
 iterations, localisation_quality, strategy, fixes_root_cause, uses_logging_well."""
 
 
+# Share of a turn's weighted score reserved for ground-truth test execution,
+# applied only on turns where the candidate actually ran/submitted code.
+EXECUTION_WEIGHT = 0.20
+
+
+def _execution_score(state: DSAState) -> tuple[float, bool]:
+    """Fraction of real sandbox test cases passed this turn.
+
+    Reads the runner result threaded onto state.latest_code_run
+    ({passed_testcases, total_testcases, overall_score}). Returns
+    (score_0_to_1, has_execution). has_execution is False when no code was run
+    this turn, so the caller can avoid penalising explanation-only turns.
+
+    Gated on a code_submit trigger: latest_code_run persists on the session
+    across turns, so without this guard a later explanation turn would reuse a
+    stale run and re-apply its execution score.
+    """
+    if state.trigger != "code_submit":
+        return 0.0, False
+    run = state.latest_code_run or {}
+    try:
+        total = int(run.get("total_testcases", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0, False
+    if total <= 0:
+        return 0.0, False
+    try:
+        passed = int(run.get("passed_testcases", 0) or 0)
+    except (TypeError, ValueError):
+        passed = 0
+    return max(0.0, min(1.0, passed / total)), True
+
+
 def _pending_followup(state: DSAState) -> str:
     """The interviewer question the candidate's current reply is answering.
 
@@ -487,38 +520,48 @@ def eval_aggregator(state: DSAState) -> dict:
         + (1.0 if state.implementation.compilation_success else 0.0) * 0.30
     )
     debugging = state.debug_profile.bug_localisation_quality
-    communication = (
-        (1.0 if state.behaviour_profile.speech.thinks_aloud else 0.0) * 0.4
-        + (1.0 if state.behaviour_profile.speech.explains_intuition else 0.0) * 0.6
-    )
+    communication = _communication_score(state)
     behavioural = state.behaviour_profile.overall_confidence
     answer_relevance = state.understanding.answer_relevance
+
+    # Real code execution: fraction of actual test cases that passed in the
+    # sandbox runner this turn. Unlike `implementation` (LLM-judged), this is
+    # ground truth — but it only exists when the candidate actually ran/submitted
+    # code, so we only weight it when a real run is present and rebalance the
+    # other weights down proportionally to keep the total summing to 1.0.
+    execution, has_execution = _execution_score(state)
 
     # When the candidate is answering an interviewer follow-up, how well they
     # addressed THAT question is a first-class signal — give it real weight by
     # rebalancing the standard weights so they still sum to 1.0.
     answered_followup = bool(_pending_followup(state))
     if answered_followup:
-        weighted = (
-            understanding * 0.12
-            + approach * 0.25
-            + complexity * 0.13
-            + implementation * 0.18
-            + debugging * 0.08
-            + communication * 0.04
-            + behavioural * 0.05
-            + answer_relevance * 0.15
-        )
+        base = {
+            "understanding": understanding * 0.12,
+            "approach": approach * 0.25,
+            "complexity": complexity * 0.13,
+            "implementation": implementation * 0.18,
+            "debugging": debugging * 0.08,
+            "communication": communication * 0.04,
+            "behavioural": behavioural * 0.05,
+            "answer_relevance": answer_relevance * 0.15,
+        }
     else:
-        weighted = (
-            understanding * 0.15
-            + approach * 0.30
-            + complexity * 0.15
-            + implementation * 0.20
-            + debugging * 0.10
-            + communication * 0.05
-            + behavioural * 0.05
-        )
+        base = {
+            "understanding": understanding * 0.15,
+            "approach": approach * 0.30,
+            "complexity": complexity * 0.15,
+            "implementation": implementation * 0.20,
+            "debugging": debugging * 0.10,
+            "communication": communication * 0.05,
+            "behavioural": behavioural * 0.05,
+        }
+    if has_execution:
+        # Reserve EXECUTION_WEIGHT for ground-truth test results and scale the
+        # rest down so weights still sum to 1.0.
+        weighted = sum(base.values()) * (1.0 - EXECUTION_WEIGHT) + execution * EXECUTION_WEIGHT
+    else:
+        weighted = sum(base.values())
     turn_score = TurnScore(
         understanding=round(understanding, 3),
         approach_quality=round(approach, 3),
@@ -528,12 +571,14 @@ def eval_aggregator(state: DSAState) -> dict:
         communication=round(communication, 3),
         behavioural=round(behavioural, 3),
         answer_relevance=round(answer_relevance, 3),
+        execution=round(execution, 3) if has_execution else 0.0,
         weighted_total=round(weighted, 3),
         missed_edge_cases=state.understanding.misunderstood_constraints,
         suggested_followups=[],
     )
     evaluation = {
         "correctness_score": round(turn_score.approach_quality * 10, 1),
+        "test_execution_score": round(execution * 10, 1) if has_execution else None,
         "optimization_score": round(turn_score.complexity_accuracy * 10, 1),
         "debugging_score": round(turn_score.debugging * 10, 1),
         "communication_score": round(turn_score.communication * 10, 1),
@@ -554,6 +599,41 @@ def eval_aggregator(state: DSAState) -> dict:
         "reasoning": state.complexity.actual_time or "Complexity analysis pending.",
     }
     return {"turn_score": turn_score, "evaluation": evaluation, "comparison": comparison}
+
+
+def _communication_score(state: DSAState) -> float:
+    """Per-turn communication quality.
+
+    Blends two independent signals and keeps the stronger so neither channel can
+    zero out the other:
+      • voice — thinking aloud / explaining intuition (only set when audio analysis
+        ran, so it is absent in typed-only sessions);
+      • text — did the candidate actually explain, with structure, causal reasoning,
+        complexity language, or a clarifying question?
+
+    Without the text component, every typed session scored communication = 0 even
+    when the candidate explained their approach clearly in writing.
+    """
+    speech = state.behaviour_profile.speech
+    voice = (0.4 if speech.thinks_aloud else 0.0) + (0.6 if speech.explains_intuition else 0.0)
+
+    expl = state.candidate_explanation.strip()
+    lowered = expl.lower()
+    words = expl.split()
+    text = 0.0
+    if len(words) >= 5:
+        text += 0.30
+    if len(words) >= 25:
+        text += 0.20
+    if any(p in lowered for p in _DEPTH_PHRASES):
+        text += 0.25
+    if any(t in lowered for t in _COMPLEXITY_TERMS):
+        text += 0.15
+    if "?" in expl:  # asking a clarifying question is a positive communication signal
+        text += 0.10
+    text = min(1.0, text)
+
+    return round(min(1.0, max(voice, text)), 3)
 
 
 def _heuristic_understanding(state: DSAState) -> float:

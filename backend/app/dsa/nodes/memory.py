@@ -5,22 +5,13 @@ import time
 from app.dsa.progress import refresh_dsa_progress
 from app.dsa.state import DSAState, SessionMemory, TurnRecord
 
-# Weak/strong areas are decided from the SESSION AVERAGE of each skill dimension
-# across turns where that dimension was actually exercised — never from a single
-# (often early, low) turn. These are the only tunable cutoffs.
-WEAK_AREA_THRESHOLD = 0.45      # avg below this → flagged as a weak area
-STRONG_AREA_THRESHOLD = 0.68    # avg at/above this → flagged as a strong area
-_MIN_SPEECH_WORDS = 5           # speech needed before judging spoken dimensions
-_MIN_CODE_CHARS = 10            # code needed before judging code dimensions
-
-# (TurnScore attribute, area label, requires_code?)
-_SKILL_DIMENSIONS = (
-    ("approach_quality",    "approach_quality",    False),
-    ("complexity_accuracy", "complexity_analysis", False),
-    ("communication",       "communication",       False),
-    ("implementation",      "code_quality",        True),
-    ("debugging",           "debugging",           True),
-)
+# Score thresholds for classifying the current problem's DSA topics as weak or strong.
+# A topic is "strong" when the candidate solved the problem and explained it well;
+# "weak" when they struggled (low approach + complexity scores).
+_WEAK_SCORE_THRESHOLD = 0.40
+_STRONG_SCORE_THRESHOLD = 0.65
+_MIN_SPEECH_WORDS = 5
+_MIN_CODE_CHARS = 10
 
 
 def turn_memory_writer(state: DSAState) -> dict:
@@ -64,22 +55,36 @@ def behaviour_memory_writer(state: DSAState) -> dict:
     def _coded(t: TurnRecord) -> bool:
         return len(t.code_excerpt.strip()) >= _MIN_CODE_CHARS
 
-    # Recompute weak/strong fresh each turn from the running average of each
-    # dimension over the turns where it was actually exercised. This is
-    # self-correcting: a single weak early turn no longer permanently brands a
-    # skill, and a dimension that was never used (e.g. debugging before any code)
-    # is left unjudged rather than flagged weak by default.
+    # Classify the current problem's DSA topics as weak or strong based on how
+    # well the candidate solved and explained it. Uses the problem's own topic
+    # tags (e.g. "Arrays", "Dynamic Programming") — not internal skill labels.
+    topics = [
+        str(t).replace("_", " ").title()
+        for t in (state.config.allowed_patterns or [])
+    ]
+    # Fallback: derive topics from approach patterns actually recognised this session
+    if not topics:
+        topics = [
+            str(p).replace("dsa_pattern_", "").replace("_", " ").title()
+            for p in state.memory.approach_patterns
+            if str(p).startswith("dsa_pattern_")
+        ]
+
+    applicable = [t for t in turns if _spoke(t)]
+    if applicable:
+        avg_approach = sum(t.score.approach_quality for t in applicable) / len(applicable)
+        avg_complexity = sum(t.score.complexity_accuracy for t in applicable) / len(applicable)
+        avg_score = (avg_approach * 0.6 + avg_complexity * 0.4)
+    else:
+        avg_score = 0.0
+
     weak: list[str] = []
     strong: list[str] = []
-    for attr, label, requires_code in _SKILL_DIMENSIONS:
-        applicable = [t for t in turns if (_coded(t) if requires_code else _spoke(t))]
-        if not applicable:
-            continue
-        avg = sum(getattr(t.score, attr) for t in applicable) / len(applicable)
-        if avg < WEAK_AREA_THRESHOLD:
-            weak.append(label)
-        elif avg >= STRONG_AREA_THRESHOLD:
-            strong.append(label)
+    if topics:
+        if avg_score >= _STRONG_SCORE_THRESHOLD:
+            strong = topics
+        elif avg_score < _WEAK_SCORE_THRESHOLD:
+            weak = topics
 
     return {
         "memory": memory.model_copy(

@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.learning_agent.services.embeddings import cosine_similarity, embed_text, tokenize
+from app.learning_agent.services.embeddings import (
+    LOCAL_MODEL,
+    cosine_similarity,
+    embed_for_model,
+    tokenize,
+)
 from app.learning_agent.services.source_store import get_chunks_for_docs
 
 
@@ -10,17 +15,51 @@ def search_chunks(question: str, *, doc_ids: list[str] | None = None, user_id: s
     chunks = get_chunks_for_docs(doc_ids, user_id)
     if not chunks:
         return []
-    query_embedding = embed_text(question)
+
+    # Chunks may have been embedded by different models (e.g. older docs use the
+    # local hash embedding, newer ones use a provider model). Cosine is only valid
+    # within the same space, so embed the query once per model present and score
+    # each chunk against its own space.
     query_tokens = set(tokenize(question))
+    query_vectors: dict[str, list[float]] = {}
+
     scored = []
     for chunk in chunks:
-        similarity = cosine_similarity(query_embedding, chunk.get("embedding") or [])
+        model_tag = chunk.get("embed_model") or LOCAL_MODEL
+        if model_tag not in query_vectors:
+            query_vectors[model_tag] = embed_for_model(question, model_tag)
+        similarity = cosine_similarity(query_vectors[model_tag], chunk.get("embedding") or [])
         chunk_tokens = set(tokenize(chunk.get("text") or ""))
         lexical = len(query_tokens & chunk_tokens) / max(len(query_tokens), 1)
         score = (0.78 * similarity) + (0.22 * lexical)
         scored.append({**chunk, "score": round(float(score), 4)})
+
     scored.sort(key=lambda item: item["score"], reverse=True)
-    return scored[:top_k]
+    return _dedupe_near_duplicates(scored, top_k)
+
+
+def _dedupe_near_duplicates(scored: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+    """Overlapping chunks (the chunker keeps a 180-char overlap) can surface the
+    same passage twice. Drop a lower-ranked chunk when its token set is almost
+    identical to one already selected, so the LLM context stays diverse."""
+    selected: list[dict[str, Any]] = []
+    selected_tokens: list[set[str]] = []
+    for item in scored:
+        tokens = set(tokenize(item.get("text") or ""))
+        if tokens:
+            duplicate = False
+            for existing in selected_tokens:
+                overlap = len(tokens & existing) / max(len(tokens | existing), 1)
+                if overlap >= 0.82:
+                    duplicate = True
+                    break
+            if duplicate:
+                continue
+        selected.append(item)
+        selected_tokens.append(tokens)
+        if len(selected) >= top_k:
+            break
+    return selected
 
 
 def confidence_from_results(results: list[dict[str, Any]]) -> str:

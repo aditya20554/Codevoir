@@ -269,6 +269,7 @@ class TurnScore(BaseModel):
     communication: float = 0.0
     behavioural: float = 0.0
     answer_relevance: float = 0.0  # quality of reply vs the follow-up asked (0 if none)
+    execution: float = 0.0  # fraction of real test cases passed this turn (0 if no run)
     weighted_total: float = 0.0
     missed_edge_cases: list[str] = Field(default_factory=list)
     suggested_followups: list[str] = Field(default_factory=list)

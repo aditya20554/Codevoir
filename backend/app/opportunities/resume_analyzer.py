@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from typing import Any, Optional
 
@@ -106,61 +105,32 @@ _PROMPT_TMPL = _PROMPT_TMPL.replace("{ref_year}", str(_REF_YEAR)).replace("{{res
 def _call_llm(resume_text: str) -> Optional[dict[str, Any]]:
     prompt = _PROMPT_TMPL.format(resume_text=resume_text[:6000])
 
-    # 1. Anthropic / Claude
-    try:
-        import anthropic
-        key = os.environ.get("ANTHROPIC_API_KEY", "")
-        if key:
-            client = anthropic.Anthropic(api_key=key)
-            msg = client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=2048,
-                system=_SYSTEM,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            raw = msg.content[0].text.strip()
-            # Strip markdown fences if model includes them
-            raw = re.sub(r"^```(?:json)?\s*", "", raw)
-            raw = re.sub(r"\s*```$", "", raw)
-            return json.loads(raw)
-    except Exception as exc:
-        logger.debug("Claude resume analysis: %s", exc)
-
-    # 2. Groq / Gemini via litellm
     try:
         import litellm
+        from app.core.config import settings
 
-        groq_key = os.environ.get("GROQ_API_KEY", "")
-        gemini_key = (
-            os.environ.get("GEMINI_API_KEY")
-            or os.environ.get("GOOGLE_API_KEY")
-            or ""
+        key = settings.OPENAI_API_KEY
+        if not key:
+            return None
+
+        model = settings.OPENAI_MODEL or "gpt-4o-mini"
+
+        resp = litellm.completion(
+            model=model,
+            api_key=key,
+            messages=[
+                {"role": "system", "content": _SYSTEM},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=2048,
+            temperature=0.0,
         )
-
-        model: Optional[str] = None
-        if groq_key:
-            os.environ.setdefault("GROQ_API_KEY", groq_key)
-            model = "groq/llama-3.3-70b-versatile"
-        elif gemini_key:
-            os.environ.setdefault("GEMINI_API_KEY", gemini_key)
-            model = "gemini/gemini-1.5-flash"
-
-        if model:
-            resp = litellm.completion(
-                model=model,
-                messages=[
-                    {"role": "system", "content": _SYSTEM},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=2048,
-                temperature=0.0,
-            )
-            raw = resp.choices[0].message.content.strip()
-            raw = re.sub(r"^```(?:json)?\s*", "", raw)
-            raw = re.sub(r"\s*```$", "", raw)
-            return json.loads(raw)
+        raw = resp.choices[0].message.content.strip()
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+        return json.loads(raw)
     except Exception as exc:
-        logger.debug("LiteLLM resume analysis: %s", exc)
+        logger.debug("OpenAI resume analysis: %s", exc)
 
     return None
 
