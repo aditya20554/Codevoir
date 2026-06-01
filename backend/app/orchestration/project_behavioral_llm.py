@@ -107,6 +107,7 @@ class ProjectBehavioralLLMEvaluation(BaseModel):
     has_metric: bool = False
     exaggeration_risk: bool = False
     accountability_gap: bool = False
+    unverified_claims: list[str] = Field(default_factory=list)
     context_alignment: dict[str, Any] = Field(default_factory=dict)
     followup_intent: str = "move_forward"
     next_question: str = ""
@@ -122,6 +123,7 @@ class ProjectBehavioralLLMEvaluation(BaseModel):
         "strengths",
         "weak_areas",
         "technical_terms",
+        "unverified_claims",
         mode="before",
     )
     @classmethod
@@ -190,6 +192,7 @@ class ProjectBehavioralLLMEvaluation(BaseModel):
             "star_components": self.star_components.model_dump(),
             "exaggeration_risk": self.exaggeration_risk,
             "accountability_gap": self.accountability_gap,
+            "unverified_claims": self.unverified_claims,
             "followup_intent": self.followup_intent,
             "next_question": self.next_question,
             "next_question_reason": self.next_question_reason,
@@ -199,6 +202,15 @@ class ProjectBehavioralLLMEvaluation(BaseModel):
 PROJECT_BEHAVIORAL_EVALUATION_SYSTEM_PROMPT = """You are a realistic Project + Behavioural interview evaluator.
 Evaluate only from the candidate answer, resume context, job description, company context, and prior turns.
 Do not praise resume projects, JD skills, company fit, STAR components, metrics, or ownership unless the candidate actually demonstrated them.
+
+TRUTHFULNESS / CLAIM VERIFICATION — verify whether what the candidate says is actually true:
+- Cross-check every concrete claim against `resume_text_excerpt`, `resume_signals`, and `prior_turns`. A claim is SUPPORTED only if that evidence corroborates it.
+- Treat as a claim: technologies/tools used, scope of ownership ("I built/led/designed"), metrics and numbers, team size, role, timelines, and outcomes.
+- List in `unverified_claims` (verbatim or closely paraphrased) any statement that is: (a) absent from or contradicts the resume/prior turns, (b) a metric or outcome with no plausible basis, or (c) a vague superlative presented as fact ("10x", "saved millions", "100% accurate", "single-handedly").
+- Set `accountability_gap` true when the candidate hides behind "we" without stating their personal contribution.
+- Set `exaggeration_risk` true when claims are inflated or unsupported.
+- The `authenticity` score (0-10) MUST reflect verifiability: 8-10 only when claims are specific and corroborated by resume/prior turns; 4-6 when partly supported or unverifiable; 0-3 when claims contradict the resume, are clearly inflated, or look fabricated. Do not reward confident delivery — reward verifiable truth.
+- Never invent corroboration that is not in the provided context. When in doubt, treat a claim as unverified rather than true.
 
 PROJECT ANCHORING — this is the most important rule:
 - `active_project` is the project the candidate is currently discussing. Your next_question MUST stay on `active_project` and go deeper into it (its architecture, the candidate's specific ownership, tradeoffs, results) — UNLESS `must_switch_project` is true.
@@ -323,6 +335,7 @@ def evaluate_project_behavioral_with_llm(
         "star_components": {},
         "exaggeration_risk": False,
         "accountability_gap": False,
+        "unverified_claims": [],
         "followup_intent": "move_forward",
         "next_question": next_question,
         "next_question_reason": "Structured LLM output could not be parsed; used natural LLM response.",

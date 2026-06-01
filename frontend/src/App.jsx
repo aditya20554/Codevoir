@@ -11,26 +11,19 @@ const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000"
 // Dead ports (8010) removed — they caused "session not found" errors to be swallowed.
 const API_BASES = [...new Set(["", API])]
 
-// ElevenLabs TTS — set VITE_ELEVENLABS_API_KEY in .env.local to enable.
-// Falls back to browser Web Speech API when key is absent.
-const EL_API_KEY = import.meta.env.VITE_ELEVENLABS_API_KEY || ""
-const EL_VOICE_ID = import.meta.env.VITE_ELEVENLABS_VOICE_ID || "21m00Tcm4TlvDq8ikWAM"
-const EL_MODEL = "eleven_turbo_v2_5"   // lowest latency model
-
-// onAudioReady(audio) is called with the Audio element as soon as it exists,
-// allowing the caller to store it for interrupt support before playback starts.
-async function _elevenLabsTTS(text, onAudioReady) {
+// TTS — calls backend /api/tts (Fish Audio proxied, key stays on server).
+// Falls back to browser Web Speech API if the backend call fails.
+async function _backendTTS(text, onAudioReady) {
   const safeText = text.length > 4800 ? text.slice(0, 4800) + "..." : text
-  const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${EL_VOICE_ID}/stream`, {
+  const res = await fetch("/api/tts", {
     method: "POST",
-    headers: { "Content-Type": "application/json", "xi-api-key": EL_API_KEY },
-    body: JSON.stringify({
-      text: safeText,
-      model_id: EL_MODEL,
-      voice_settings: { stability: 0.48, similarity_boost: 0.78, style: 0.0, use_speaker_boost: true },
-    }),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text: safeText }),
   })
-  if (!res.ok) throw new Error(`ElevenLabs ${res.status}`)
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => "")
+    throw new Error(`TTS ${res.status}: ${errBody.slice(0, 200)}`)
+  }
   const blob = await res.blob()
   const url = URL.createObjectURL(blob)
   const audio = new Audio(url)
@@ -125,6 +118,7 @@ export default function App() {
   const [llmOffline, setLlmOffline] = useState(false)
   const [llmConfigured, setLlmConfigured] = useState(true)
   const videoRef = useRef(null)
+  const chatInputRef = useRef(null)
   const recognitionRef = useRef(null)
   const autoVoiceRef = useRef(false)
   const liveTranscriptRef = useRef("")
@@ -307,13 +301,30 @@ export default function App() {
   useEffect(() => {
     if (screen !== "interview") return
     let active = true
-    navigator.mediaDevices?.getUserMedia({ video: true, audio: false })
-      .then((stream) => {
-        if (active && videoRef.current) videoRef.current.srcObject = stream
-      })
-      .catch(() => setWarning("Camera permission is blocked. Voice and manual text mode still work."))
+    const startCamera = (attempt = 0) => {
+      if (!navigator.mediaDevices?.getUserMedia) return
+      navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+        .then((stream) => {
+          if (!active || !videoRef.current) return
+          videoRef.current.srcObject = stream
+          videoRef.current.play().catch(() => {})
+        })
+        .catch((err) => {
+          if (!active) return
+          const name = err?.name || ""
+          console.warn("Camera error:", name, err?.message)
+          if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+            setWarning("Camera permission is blocked. Voice and manual text mode still work.")
+          } else if (attempt < 4) {
+            setTimeout(() => startCamera(attempt + 1), 1000)
+          }
+        })
+    }
+    // Small initial delay so the video element is fully mounted before requesting
+    const t = setTimeout(() => startCamera(), 300)
     return () => {
       active = false
+      clearTimeout(t)
       if (voiceRestartTimerRef.current) window.clearTimeout(voiceRestartTimerRef.current)
       videoRef.current?.srcObject?.getTracks?.().forEach((track) => track.stop())
     }
@@ -322,6 +333,14 @@ export default function App() {
   useEffect(() => {
     autoVoiceRef.current = autoVoice
   }, [autoVoice])
+
+  useEffect(() => {
+    if (chatOpen) {
+      // Give the sidebar a frame to mount, then pull focus into the textarea
+      const t = setTimeout(() => chatInputRef.current?.focus(), 50)
+      return () => clearTimeout(t)
+    }
+  }, [chatOpen])
 
   useEffect(() => {
     liveTranscriptRef.current = liveTranscript
@@ -691,18 +710,14 @@ export default function App() {
       setVoiceState(recognitionRef.current ? "listening" : "user_turn")
     }
 
-    if (EL_API_KEY) {
-      _elevenLabsTTS(text, (audio) => { currentAudioRef.current = audio })
-        .then(finishSpeaking)
-        .catch((err) => {
-          if (speechToken !== speechTokenRef.current) return
-          console.warn("ElevenLabs TTS failed, using browser voice:", err)
-          currentAudioRef.current = null
-          _speakBrowserTTS(text, finishSpeaking, speechToken)
-        })
-    } else {
-      _speakBrowserTTS(text, finishSpeaking, speechToken)
-    }
+    _backendTTS(text, (audio) => { currentAudioRef.current = audio })
+      .then(finishSpeaking)
+      .catch((err) => {
+        if (speechToken !== speechTokenRef.current) return
+        console.warn("Backend TTS failed, falling back to browser voice:", err)
+        currentAudioRef.current = null
+        _speakBrowserTTS(text, finishSpeaking, speechToken)
+      })
   }
 
   function _speakBrowserTTS(text, onDone, speechToken) {
@@ -982,6 +997,12 @@ export default function App() {
     return <Feedback report={r} onRestart={() => startRound(rt)} onBack={() => setScreen("dashboard")} />
   }
 
+  // Report requested but not yet loaded (first open of a report regenerates on the
+  // server). Show the loading screen instead of falling through to a blank view.
+  if (screen === "feedback") {
+    return <FeedbackLoading onBack={() => setScreen("dashboard")} />
+  }
+
   if (screen === "opportunities") {
     return <OpportunitiesPage onBack={() => setScreen("dashboard")} />
   }
@@ -1068,7 +1089,7 @@ export default function App() {
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <span className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${!llmConfigured ? "border-amber-600 bg-amber-950 text-amber-300" : llmOffline ? "border-red-500 bg-red-950 text-red-300" : "border-emerald-700 bg-emerald-950 text-emerald-300"}`} title={!llmConfigured ? "No API key set — add GROQ_API_KEY or GEMINI_API_KEY to .env" : llmOffline ? "The AI model can't be reached right now — replies are limited" : "AI model is responding normally"}>
+          <span className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${!llmConfigured ? "border-amber-600 bg-amber-950 text-amber-300" : llmOffline ? "border-red-500 bg-red-950 text-red-300" : "border-emerald-700 bg-emerald-950 text-emerald-300"}`} title={!llmConfigured ? "No API key set — add OPENAI_API_KEY to backend/.env" : llmOffline ? "The AI model can't be reached right now — replies are limited" : "AI model is responding normally"}>
             <span className={`h-2 w-2 rounded-full ${!llmConfigured ? "bg-amber-400" : llmOffline ? "bg-red-400" : "bg-emerald-400"}`} />
             {!llmConfigured ? "AI not configured" : llmOffline ? "AI offline" : "AI online"}
           </span>
@@ -1089,16 +1110,16 @@ export default function App() {
 
       {warning && <div className="fixed left-1/2 top-20 z-20 flex -translate-x-1/2 items-center gap-2 rounded bg-amber-300 px-4 py-2 font-medium text-slate-950"><AlertTriangle size={18} /> {warning}</div>}
 
-      {!llmConfigured && <div className="fixed left-1/2 top-32 z-20 flex -translate-x-1/2 items-center gap-2 rounded border border-amber-500 bg-amber-950 px-4 py-2 text-sm font-medium text-amber-100"><AlertTriangle size={16} /> No API key configured — add GROQ_API_KEY or GEMINI_API_KEY to your .env file for AI responses.</div>}
+      {!llmConfigured && <div className="fixed left-1/2 top-32 z-20 flex -translate-x-1/2 items-center gap-2 rounded border border-amber-500 bg-amber-950 px-4 py-2 text-sm font-medium text-amber-100"><AlertTriangle size={16} /> No API key configured — add OPENAI_API_KEY to backend/.env for AI responses.</div>}
       {llmConfigured && llmOffline && <div className="fixed left-1/2 top-32 z-20 flex -translate-x-1/2 items-center gap-2 rounded border border-red-500 bg-red-950 px-4 py-2 text-sm font-medium text-red-100"><AlertTriangle size={16} /> AI is currently offline — answers are limited and may be generic until it reconnects.</div>}
 
       <div className="fixed z-20 w-48 rounded border border-slate-700 bg-slate-950/95 p-2 shadow-2xl" style={{ left: cameraPos.x, top: cameraPos.y }}>
         <div onPointerDown={startCameraDrag} className="mb-2 flex cursor-move touch-none select-none items-center justify-between px-1 text-xs text-slate-300"><span className="flex items-center gap-1"><Camera size={14} /> Candidate</span><span>{voiceState === "listening" ? "Listening" : voiceState === "ai_speaking" ? "AI speaking" : "Mic ready"}</span></div>
-        <video ref={videoRef} autoPlay muted playsInline className="aspect-video w-full rounded bg-slate-900 object-cover" />
+        <video ref={videoRef} autoPlay muted playsInline className="aspect-video w-full rounded bg-slate-900 object-cover" style={{ transform: "scaleX(-1)" }} />
         {liveTranscript && <div className="mt-2 rounded bg-slate-900 p-2 text-xs text-cyan-100">{liveTranscript}</div>}
       </div>
 
-      <section className={`relative z-10 grid min-h-0 grid-cols-1 gap-4 p-4 ${isDsaRound ? "lg:grid-cols-2" : ""}`}>
+      <section className={`relative z-10 grid min-h-0 grid-cols-1 gap-4 p-4 ${isCsRound ? "" : "lg:grid-cols-2"}`}>
         <aside className={`dashboard-glass h-[calc(100vh-96px)] ${isCsRound ? "flex items-center justify-center overflow-hidden p-6" : "overflow-y-auto"}`}>
           {!isCsRound && <div className="sticky top-0 z-10 border-b border-slate-800/80 bg-slate-950/70 px-5 py-4 backdrop-blur-xl">
             <div className="flex items-center justify-between gap-3">
@@ -1125,7 +1146,7 @@ export default function App() {
           )}
         </aside>
 
-        <section className="h-[calc(100vh-96px)] min-h-0">
+        {!isCsRound && <section className="h-[calc(100vh-96px)] min-h-0">
           {isDsaRound ? <div className="dashboard-glass h-full">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
               <div className="flex items-center gap-2 font-semibold"><Code2 size={18} /> Code</div>
@@ -1136,34 +1157,42 @@ export default function App() {
                 <option value="java">Java</option>
               </select>
             </div>
-            <div className="grid h-[calc(100%-57px)] grid-rows-[1fr_auto]">
-              <Editor language={monacoLanguage(language)} theme="vs-dark" value={code} onChange={(value) => setCode(value || "")} onMount={onEditorMount} options={{ minimap: { enabled: false }, fontSize: 14 }} />
-              <div className="grid gap-2 border-t border-slate-800 p-3">
-                <div className="flex items-center justify-between gap-2">
+            <div className="flex h-[calc(100%-57px)] flex-col">
+              <div className="min-h-0 flex-1">
+                <Editor language={monacoLanguage(language)} theme="vs-dark" value={code} onChange={(value) => setCode(value || "")} onMount={onEditorMount} options={{ minimap: { enabled: false }, fontSize: 14 }} />
+              </div>
+              <div className="flex-none border-t border-slate-800">
+                <div className="flex items-center justify-between gap-2 p-3">
                   <div className="flex items-center gap-2">
                     <button onClick={runTests} disabled={isRunning} className="inline-flex items-center gap-2 rounded border border-slate-600 bg-slate-800 px-4 py-2 font-semibold text-slate-100 disabled:opacity-50"><Play size={17} /> {isRunning ? "Running…" : "Run"}</button>
                     <button onClick={submitCode} disabled={isBusy} className="inline-flex items-center gap-2 rounded border border-cyan-600 bg-cyan-950 px-4 py-2 font-semibold text-cyan-100 disabled:opacity-50"><Send size={17} /> Submit</button>
                   </div>
-                  {codeResult && <span className="text-sm text-slate-300">{codeResult.passed_testcases}/{codeResult.total_testcases} tests passed · {codeResult.overall_score}% · {codeResult.language}</span>}
+                  {codeResult && <span className="text-sm text-slate-300">{codeResult.passed_testcases}/{codeResult.total_testcases} passed · {codeResult.overall_score}%</span>}
                 </div>
-                {codeResult && <div className="grid max-h-56 gap-2 overflow-y-auto md:grid-cols-2">
-                  {(codeResult.testcase_results || []).map((tc, index) => <div key={`${testValue(tc.input)}-${index}`} className={`rounded border p-2 text-xs ${tc.passed ? "border-emerald-800 bg-emerald-950/80 text-emerald-100" : "border-red-800 bg-red-950/80 text-red-100"}`}>
-                    <div className="mb-1 flex items-center justify-between gap-2 font-semibold">
-                      <span>{tc.visible ? `Case ${index + 1}` : `Hidden ${index + 1}`}</span>
-                      <span>{tc.passed ? "Passed" : "Failed"}</span>
+                {codeResult && (
+                  <div className="max-h-64 overflow-y-auto border-t border-slate-800/60 px-3 pb-3">
+                    <div className="grid gap-2 pt-2 md:grid-cols-2">
+                      {(codeResult.testcase_results || []).map((tc, index) => (
+                        <div key={`${testValue(tc.input)}-${index}`} className={`rounded border p-2 text-xs ${tc.passed ? "border-emerald-800 bg-emerald-950/80 text-emerald-100" : "border-red-800 bg-red-950/80 text-red-100"}`}>
+                          <div className="mb-1 flex items-center justify-between gap-2 font-semibold">
+                            <span>{tc.visible ? `Case ${index + 1}` : `Hidden ${index + 1}`}</span>
+                            <span>{tc.passed ? "✓ Passed" : "✗ Failed"}</span>
+                          </div>
+                          <div className="grid gap-1 font-mono text-[11px] leading-5 text-slate-100">
+                            <div><span className="text-slate-400">Input:</span> {testValue(tc.input)}</div>
+                            <div><span className="text-slate-400">Expected:</span> {testValue(tc.expected_output)}</div>
+                            <div><span className="text-slate-400">Actual:</span> {testValue(tc.actual_output)}</div>
+                            {tc.stderr && <div className="whitespace-pre-wrap text-red-200"><span className="text-slate-400">Error:</span> {tc.stderr}</div>}
+                          </div>
+                        </div>
+                      ))}
                     </div>
-                    <div className="grid gap-1 font-mono text-[11px] leading-5 text-slate-100">
-                      <div><span className="text-slate-400">Input:</span> {testValue(tc.input)}</div>
-                      <div><span className="text-slate-400">Expected:</span> {testValue(tc.expected_output)}</div>
-                      <div><span className="text-slate-400">Actual:</span> {testValue(tc.actual_output)}</div>
-                      {tc.stderr && <div className="whitespace-pre-wrap text-red-200"><span className="text-slate-400">Error:</span> {tc.stderr}</div>}
-                    </div>
-                  </div>)}
-                </div>}
+                  </div>
+                )}
               </div>
             </div>
-          </div> : <InterviewWorkspace input={input} setInput={setInput} isBusy={isBusy} sendMessage={sendMessage} toggleMic={toggleMic} autoVoice={autoVoice} voiceState={voiceState} liveTranscript={liveTranscript} lastAiMessage={lastAiMessage} isCsRound={isCsRound} scratchpad={scratchpad} setScratchpad={setScratchpad} scratchpadMode={scratchpadMode} setScratchpadMode={setScratchpadMode} />}
-        </section>
+          </div> : <InterviewWorkspace input={input} setInput={setInput} isBusy={isBusy} sendMessage={sendMessage} toggleMic={toggleMic} autoVoice={autoVoice} voiceState={voiceState} liveTranscript={liveTranscript} lastAiMessage={lastAiMessage} />}
+        </section>}
 
         {chatOpen && <aside className="fixed bottom-5 right-5 z-40 flex h-[520px] w-[460px] max-w-[96vw] flex-col rounded border border-slate-700 bg-slate-950 shadow-2xl">
           <div className="flex items-center justify-between border-b border-slate-800 p-3">
@@ -1175,9 +1204,9 @@ export default function App() {
             {messages.slice(-6).map((m, i) => m.role === "thinking" ? <div key={i} className="flex items-center gap-2 rounded bg-cyan-950/50 p-3 text-sm text-cyan-200 animate-pulse"><span className="inline-block h-2 w-2 rounded-full bg-cyan-400 animate-bounce" />Thinking...</div> : <div key={i} className={`rounded p-3 text-sm ${m.role === "candidate" ? "bg-slate-800" : m.role === "system" ? "border border-cyan-600 bg-cyan-900/30 text-cyan-300 text-xs" : "bg-cyan-950 text-cyan-50"}`}><b>{m.role === "candidate" ? "You" : m.role === "system" ? "↑" : "AI"}:</b> {m.content}{m.degraded && <span className="ml-2 rounded bg-amber-900/60 px-1.5 py-0.5 text-[10px] text-amber-300" title="AI service was temporarily unavailable — this is a pre-built response">offline mode</span>}</div>)}
           </div>
           <div className="border-t border-slate-800 p-3">
-            <textarea value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !isBusy && input.trim()) { e.preventDefault(); sendMessage() } }} placeholder="Type your answer or question… (Enter to send, Shift+Enter for newline)" className="h-24 w-full resize-none rounded border border-slate-700 bg-slate-950 p-3 text-sm outline-none focus:border-cyan-400" />
+            <textarea ref={chatInputRef} value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !isBusy && input.trim()) { e.preventDefault(); sendMessage() } }} placeholder="Type your answer or question… (Enter to send, Shift+Enter for newline)" className="h-24 w-full resize-none rounded border border-slate-600 bg-slate-900 p-3 text-sm text-slate-100 outline-none focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400/40" />
             <div className="mt-2 flex gap-2">
-              <button onClick={() => sendMessage()} disabled={isBusy || !input.trim()} className="flex-1 rounded bg-cyan-400 px-3 py-2 font-semibold text-slate-950 disabled:opacity-50 disabled:cursor-not-allowed">Send</button>
+              <button onClick={() => { sendMessage(); setTimeout(() => chatInputRef.current?.focus(), 50) }} disabled={isBusy || !input.trim()} className="flex-1 rounded bg-cyan-400 px-3 py-2 font-semibold text-slate-950 disabled:opacity-50 disabled:cursor-not-allowed">{isBusy ? "Sending…" : "Send"}</button>
               <button onClick={toggleMic} className={`rounded border px-3 py-2 ${autoVoice || voiceState === "listening" ? "border-red-400 text-red-200" : "border-slate-600"}`} title="Toggle microphone">{autoVoice || voiceState === "listening" ? <Square size={18} /> : <Mic size={18} />}</button>
             </div>
             {liveTranscript && <div className="mt-2 rounded bg-slate-900 p-2 text-xs text-cyan-100">Hearing: {liveTranscript}</div>}
@@ -2580,11 +2609,11 @@ function RoundContext({ title, items }) {
   return <div className="space-y-4 p-5 text-sm text-slate-300">{title && <div><div className="text-xs uppercase text-slate-500">Round context</div><h3 className="mt-1 text-lg font-semibold text-slate-100">{title}</h3></div>}<div className="grid gap-2">{items.filter(Boolean).map((item) => <div key={item} className="rounded bg-slate-950 p-3">{item}</div>)}</div></div>
 }
 
-function InterviewWorkspace({ input, setInput, isBusy, sendMessage, toggleMic, autoVoice, voiceState, liveTranscript, lastAiMessage, isCsRound, scratchpad, setScratchpad, scratchpadMode, setScratchpadMode }) {
+function InterviewWorkspace({ input, setInput, isBusy, sendMessage, toggleMic, autoVoice, voiceState, liveTranscript, lastAiMessage }) {
   return (
     <div className="dashboard-glass grid h-full min-h-0 grid-rows-[auto_1fr_auto] overflow-hidden">
       <div className="border-b border-slate-800/80 px-5 py-4">
-        <div className="text-xs font-semibold uppercase tracking-[0.22em] text-cyan-300">{isCsRound ? "CS fundamentals" : "Project + behavioural"}</div>
+        <div className="text-xs font-semibold uppercase tracking-[0.22em] text-cyan-300">Project + behavioural</div>
         <h2 className="mt-1 text-xl font-semibold text-slate-50">Live interview workspace</h2>
       </div>
 
@@ -2598,23 +2627,6 @@ function InterviewWorkspace({ input, setInput, isBusy, sendMessage, toggleMic, a
             {lastAiMessage || "Loading your first question..."}
           </p>
         </section>
-
-        {isCsRound && (
-          <section className="rounded-lg border border-slate-800 bg-slate-950/70 p-4">
-            <div className="mb-3 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-sm font-semibold text-slate-200">Scratchpad</div>
-                <div className="text-xs text-slate-500">Use this for rough notes. It is sent as context with your answer.</div>
-              </div>
-              <select value={scratchpadMode} onChange={(event) => setScratchpadMode(event.target.value)} className="w-36 py-2 text-xs">
-                <option value="notes">Notes</option>
-                <option value="outline">Outline</option>
-                <option value="examples">Examples</option>
-              </select>
-            </div>
-            <textarea value={scratchpad} onChange={(event) => setScratchpad(event.target.value)} placeholder="Optional notes for this CS answer..." className="h-28 w-full resize-y rounded border border-slate-700 bg-slate-950 p-3 text-sm text-slate-100 outline-none focus:border-cyan-400" />
-          </section>
-        )}
 
         {liveTranscript && (
           <div className="rounded border border-cyan-400/25 bg-cyan-950/40 p-3 text-sm text-cyan-100">
@@ -3295,23 +3307,9 @@ function DSAFeedback({ report, onRestart, onBack }) {
             <h1 className="text-xl md:text-2xl font-bold tracking-tight text-slate-100 mb-2">
               {report.target_company ? `${report.target_company} — ` : ""}DSA Round Report
             </h1>
-            {breakdown.problem && (
+            {breakdown.problem?.topics?.length > 0 && (
               <div className="flex flex-wrap items-center gap-3 text-xs md:text-sm text-slate-500 font-semibold mb-3">
-                <span className="capitalize text-slate-700">{breakdown.problem.difficulty || "medium"} difficulty</span>
-                {breakdown.problem.topics?.length > 0 && (
-                  <>
-                    <span className="text-slate-400">·</span>
-                    <span className="text-slate-600">Topics: {breakdown.problem.topics.slice(0, 3).join(", ")}</span>
-                  </>
-                )}
-                {breakdown.submission?.total_testcases > 0 && (
-                  <>
-                    <span className="text-slate-400">·</span>
-                    <span className={breakdown.submission.passed_testcases === breakdown.submission.total_testcases ? "text-emerald-600" : "text-amber-600"}>
-                      {breakdown.submission.passed_testcases}/{breakdown.submission.total_testcases} tests passed
-                    </span>
-                  </>
-                )}
+                <span className="text-slate-600">Topics: {breakdown.problem.topics.slice(0, 3).join(", ")}</span>
               </div>
             )}
             <p className="mt-1 max-w-3xl text-sm md:text-[15px] leading-relaxed text-slate-300 font-medium">{report.summary || verdict.summary}</p>
@@ -3321,17 +3319,12 @@ function DSAFeedback({ report, onRestart, onBack }) {
               </div>
             )}
           </div>
-          <div className="hidden lg:flex items-center justify-center shrink-0 w-56 p-1">
-            <div className="h-28 w-full rounded-xl overflow-hidden border border-slate-200/60 bg-white/40 shadow-[0_4px_20px_rgba(0,0,0,0.05)] backdrop-blur-sm">
-              <img src="/report_illustration.png" alt="Evaluation graph" className="h-full w-full object-cover" />
-            </div>
-          </div>
         </motion.div>
 
         <motion.div className="mb-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4" initial="hidden" animate="show" variants={dashboardStagger}>
-          <DSAReportStat label="Overall score" value={`${Math.round(Number(report.overall_score) || 0)}/100`} helper="Correct code first; tab switches can reduce it." tone="cyan" />
+          <DSAReportStat label="Overall score" value={`${Math.round(Number(report.overall_score) || 0)}/100`} helper="Runnable test results, weighted with explanation quality." tone="cyan" />
           <DSAReportStat label="Coding solved" value={`${solved}/${assigned}`} helper="Questions with all testcases passed." tone="emerald" />
-          <DSAReportStat label="Concept clarity" value={`${metricScore("Concept Clarity")}/100`} helper="Approach and DSA understanding." tone="cyan" />
+          <DSAReportStat label="Approach" value={`${metricScore("Approach & Problem Solving")}/100`} helper="Reached optimal solution and right pattern." tone="cyan" />
           <DSAReportStat label="Integrity" value={`${integrity.score ?? 100}/100`} helper={`${integrityEvents} event${integrityEvents === 1 ? "" : "s"} shown separately.`} tone={integrityEvents ? "amber" : "emerald"} />
         </motion.div>
 
@@ -3826,11 +3819,6 @@ function CSFeedback({ report, onRestart, onBack }) {
               </div>
             )}
           </div>
-          <div className="hidden lg:flex items-center justify-center shrink-0 w-56 p-1">
-            <div className="h-28 w-full rounded-xl overflow-hidden border border-slate-200/60 bg-white/40 shadow-[0_4px_20px_rgba(0,0,0,0.05)] backdrop-blur-sm">
-              <img src="/report_illustration.png" alt="Evaluation graph" className="h-full w-full object-cover" />
-            </div>
-          </div>
           {(topicNamesAsked.length > 0 || breakdown.topics_covered?.length > 0) && (
             <div className="rounded border border-slate-800 bg-slate-900 px-5 py-4 text-sm shrink-0 flex flex-col justify-center">
               <div className="text-slate-500 text-xs mb-1 font-semibold">Topics asked</div>
@@ -3852,7 +3840,8 @@ function CSFeedback({ report, onRestart, onBack }) {
             {/* Core metrics */}
             {ev.core_metrics?.length > 0 && (
               <div className="rounded border border-slate-800 bg-slate-900 p-5">
-                <h2 className="mb-4 text-base font-semibold text-slate-100">Core Evaluation Metrics</h2>
+                <h2 className="mb-1 text-base font-semibold text-slate-100">Concept Clarity Scorecard</h2>
+                <p className="mb-4 text-xs text-slate-500">Correctness gates every score — fluent but wrong answers earn little credit for depth, application, or clarity.</p>
                 <div className="grid gap-2 sm:grid-cols-2">
                   {ev.core_metrics.map((m) => <MetricCard key={m.name} metric={m} />)}
                 </div>
@@ -3878,33 +3867,18 @@ function CSFeedback({ report, onRestart, onBack }) {
               </div>
             )}
 
-            {/* Topic profiles */}
-            {ev.topic_profiles?.length > 0 && (
+            {/* Concept clarity by topic — deterministic, correctness-based */}
+            {ev.topic_breakdown?.length > 0 && (
               <div className="rounded border border-slate-800 bg-slate-900 p-5">
-                <h2 className="mb-4 text-base font-semibold text-slate-100">Topic-by-Topic Breakdown</h2>
+                <h2 className="mb-1 text-base font-semibold text-slate-100">Concept Clarity by Topic</h2>
+                <p className="mb-4 text-xs text-slate-500">Per-topic mastery from the correctness of the concepts you actually explained. Wrong core concepts are capped low.</p>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {ev.topic_profiles.map((t, i) => <TopicProfileCard key={i} topic={t} />)}
+                  {ev.topic_breakdown.map((t, i) => (
+                    <MetricCard key={i} metric={{ name: t.topic, score: t.score, label: t.label, note: t.note }} />
+                  ))}
                 </div>
               </div>
             )}
-
-            {/* Engineering intuition + follow-up */}
-            <div className="grid gap-4 sm:grid-cols-2">
-              <EngineeringIntuitionPanel intuition={ev.engineering_intuition} />
-              <FollowUpPanel analysis={ev.follow_up_analysis} />
-            </div>
-
-            {/* Explanation coaching */}
-            {ev.explanation_coaching?.length > 0 && (
-              <div className="rounded border border-slate-800 bg-slate-900 p-5">
-                <h2 className="mb-4 text-base font-semibold text-slate-100">Explanation Coaching</h2>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {ev.explanation_coaching.map((item, i) => <ExplanationCoachingCard key={i} item={item} />)}
-                </div>
-              </div>
-            )}
-
-            <CSBenchmarkSection benchmarking={ev.benchmarking} />
 
           </div>
 
@@ -4265,11 +4239,6 @@ function PBFeedback({ report, onRestart, onBack }) {
               {report.target_company ? `${report.target_company} — ` : ""}Project + Behavioral Report
             </h1>
             <p className="mt-2 max-w-3xl text-sm md:text-[15px] leading-relaxed text-slate-300 font-medium">{report.summary}</p>
-          </div>
-          <div className="hidden lg:flex items-center justify-center shrink-0 w-56 p-1">
-            <div className="h-28 w-full rounded-xl overflow-hidden border border-slate-200/60 bg-white/40 shadow-[0_4px_20px_rgba(0,0,0,0.05)] backdrop-blur-sm">
-              <img src="/report_illustration.png" alt="Evaluation graph" className="h-full w-full object-cover" />
-            </div>
           </div>
           <div className="rounded border border-cyan-400/30 bg-cyan-400/10 px-6 py-4 text-right shadow-[0_0_40px_rgba(34,211,238,0.12)] shrink-0 flex flex-col justify-center">
             <div className="text-xs uppercase tracking-widest text-cyan-300 font-semibold">Total score</div>

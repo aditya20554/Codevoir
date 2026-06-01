@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from app.learning_agent.services.chunker import chunk_text, clean_text
-from app.learning_agent.services.embeddings import embed_text
+from app.learning_agent.services.embeddings import embed_with_model
 
 BASE_DIR = Path(__file__).resolve().parents[2] / "data" / "learning_agent"
 DOCS_DIR = BASE_DIR / "documents"
@@ -61,12 +61,14 @@ def create_document(
                 **(metadata or {}),
                 **item_meta,
             }
+            vector, embed_model = embed_with_model(chunk)
             chunks.append({
                 "id": chunk_id,
                 "doc_id": doc_id,
                 "text": chunk,
                 "metadata": merged_meta,
-                "embedding": embed_text(chunk),
+                "embedding": vector,
+                "embed_model": embed_model,
             })
 
     document = {
@@ -105,8 +107,24 @@ def get_document(doc_id: str) -> dict[str, Any] | None:
     return _safe_json_read(DOCS_DIR / f"{doc_id}.json", None)
 
 
+_CHUNK_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
 def get_chunks(doc_id: str) -> list[dict[str, Any]]:
-    return _safe_json_read(CHUNKS_DIR / f"{doc_id}.json", [])
+    """Read a document's chunks, cached in memory keyed by file mtime so repeated
+    chat/generate calls don't re-parse the same JSON every time."""
+    path = CHUNKS_DIR / f"{doc_id}.json"
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        _CHUNK_CACHE.pop(doc_id, None)
+        return []
+    cached = _CHUNK_CACHE.get(doc_id)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    chunks = _safe_json_read(path, [])
+    _CHUNK_CACHE[doc_id] = (mtime, chunks)
+    return chunks
 
 
 def get_chunks_for_docs(doc_ids: list[str] | None, user_id: str = "local-user") -> list[dict[str, Any]]:
@@ -129,6 +147,7 @@ def delete_document(doc_id: str, user_id: str = "local-user") -> bool:
             path.unlink(missing_ok=True)
         except OSError:
             return False
+    _CHUNK_CACHE.pop(doc_id, None)
     return True
 
 

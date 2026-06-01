@@ -599,7 +599,7 @@ function VisualNotes({ output }) {
   const supporting = sections
     .filter((section) => ![core, takeaways, interview].includes(section))
     .filter((section) => !/focus topics|source[- ]grounded notes/i.test(section.title))
-    .slice(0, 5)
+    .slice(0, 8)
   const takeawayItems = parseLoosePoints(takeaways?.body || "").slice(0, 6)
   const title = core?.title || "Summary Notes"
   const lead = core?.body || fallbackPoints.slice(0, 2).join(" ")
@@ -1042,18 +1042,30 @@ function parseSections(output = "") {
   const lines = output.split("\n")
   const sections = []
   let current = null
+  let inCodeFence = false
   for (const raw of lines) {
     const line = raw.trim()
-    const heading = line.match(/^(#{1,4}\s+|\*\*|)([A-Z][^:\n]{2,70})(\*\*|):?$/)
-    if ((line.startsWith("#") || heading) && line.length < 90) {
+    // Track code fences — never treat content inside them as headings
+    if (line.startsWith("```")) {
+      inCodeFence = !inCodeFence
+      if (current) current.body += `${raw}\n`
+      continue
+    }
+    if (inCodeFence) {
+      if (current) current.body += `${raw}\n`
+      continue
+    }
+    const isHashHeading = line.startsWith("#") && line.length < 90
+    const isBoldHeading = /^\*\*[A-Z][^*]{2,60}\*\*:?\s*$/.test(line)
+    if (isHashHeading || isBoldHeading) {
       if (current) sections.push(current)
-      current = { title: line.replace(/^#{1,4}\s*/, "").replace(/^\*\*|\*\*$/g, "").replace(/:$/, ""), body: "" }
+      current = { title: line.replace(/^#{1,4}\s*/, "").replace(/^\*\*|\*\*$/g, "").replace(/:$/, "").trim(), body: "" }
     } else if (current) {
       current.body += `${raw}\n`
     }
   }
   if (current) sections.push(current)
-  return sections.map((section) => ({ ...section, body: section.body.trim() })).filter((section) => section.title && section.body).slice(0, 10)
+  return sections.map((s) => ({ ...s, body: s.body.trim() })).filter((s) => s.title && s.body).slice(0, 14)
 }
 
 function findSection(sections, pattern) {

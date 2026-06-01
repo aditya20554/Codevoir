@@ -8,8 +8,8 @@ from app.learning_agent.services.vector_store import search_chunks, source_summa
 from app.services.llm_service import llm_service
 
 GENERATION_PROMPTS = {
-    "summary": "Create a high-quality source-grounded study summary for interview preparation. Use this exact markdown structure: ## Core Idea, ## Key Takeaways, ## How It Works, ## Source Example, ## Interview Answer, ## Common Mistakes, ## Quick Revision. Requirements: explain the actual concept from the selected source, not generic background; include 5-7 specific takeaways that preserve source terminology; make the example concrete and tied to the source; include why the concept matters, when to use it, and one limitation or tradeoff; write in clear student-friendly language with enough depth for an interview answer.",
-    "notes": "Create polished source-grounded summary notes for interview preparation. Use this exact markdown structure: ## Core Idea, ## Key Takeaways, ## How It Works, ## Source Example, ## Interview Answer, ## Common Mistakes, ## Quick Revision. Requirements: extract the most important ideas from the selected source; avoid vague filler; include 5-7 practical takeaways, one concrete example, one tradeoff or mistake, and a concise interview-ready answer. Keep it accurate, structured, and revision-friendly.",
+    "summary": "Create a deep, source-grounded study summary for interview preparation. Use this exact markdown structure with exactly these ## headings: ## Core Idea, ## Key Takeaways, ## How It Works, ## Real Example, ## Common Mistakes, ## Interview Answer, ## Quick Revision. Rules: (1) Every section must contain substantive content pulled directly from the source — no filler, no generic advice. (2) ## Key Takeaways must have 6-8 bullet points with specific technical details, numbers, names, or commands from the source. (3) ## How It Works must explain the actual mechanism step by step in 5-7 bullets. (4) ## Real Example must describe a concrete scenario or use case from the source in plain text — do NOT put code as a heading; if showing code, embed it inside this section as an inline code block. (5) ## Common Mistakes must list 3-5 specific, source-backed pitfalls. (6) ## Interview Answer must be a 3-4 sentence confident answer a candidate would actually say. (7) ## Quick Revision must be 4-6 one-liner bullets for rapid review.",
+    "notes": "Create polished source-grounded summary notes for interview preparation. Use this exact markdown structure with exactly these ## headings: ## Core Idea, ## Key Takeaways, ## How It Works, ## Real Example, ## Common Mistakes, ## Interview Answer, ## Quick Revision. Rules: (1) Extract the most important ideas from the selected source — no vague filler. (2) ## Key Takeaways must have 5-7 specific technical bullets from the source. (3) ## Real Example must be a concrete use case in plain text — if including code, embed it inline inside this section, never as a standalone heading. (4) ## Common Mistakes must list 3-4 source-specific pitfalls. (5) ## Interview Answer must be 2-3 confident sentences. (6) Keep it accurate, structured, and revision-friendly.",
     "cheatsheet": "Create a compact visual cheatsheet. Prefer markdown tables with columns: Concept, Meaning, Example, Interview Tip. Keep rows concise.",
     "flashcards": "Create 5-8 polished active recall flashcards from the strongest key highlights in the source context or supplied summary. Use this exact repeated format only: Q: question text on one line, A: answer text on the next line. Every question must test a concrete highlight, definition, tradeoff, example, edge case, or interview-worthy insight that appears in the source. Every answer must be source-grounded, concise, complete, and useful for revision. Avoid generic questions like 'What is key point 1?' or answers that merely restate the question.",
     "interview_questions": "Generate beginner, intermediate, advanced, and project-based interview questions. Use headings and for each question include: Ideal Answer, Follow-up, and What the interviewer tests.",
@@ -41,7 +41,7 @@ def generate_material(
 ) -> dict[str, Any]:
     weak_topics = weak_topics or []
     query = " ".join(weak_topics) or extra_context or generation_type.replace("_", " ")
-    results = search_chunks(query, doc_ids=doc_ids, user_id=user_id, top_k=10)
+    results = search_chunks(query, doc_ids=doc_ids, user_id=user_id, top_k=16)
     if generation_type in {"flowchart", "mindmap"}:
         results = _flowchart_coverage_chunks(doc_ids, user_id) or results
     elif generation_type in {"summary", "notes", "project_pitch", "architecture_map", "judge_demo_kit"}:
@@ -80,7 +80,12 @@ Rules:
 - For flowcharts, do not stop at category names. Every branch must drill into concrete source details and include commands/code/config/examples when present.
 """.strip()
     fallback = _fallback_generation(generation_type, weak_topics, results, extra_context)
-    max_tokens = 3600 if generation_type in {"flowchart", "mindmap"} else 1200
+    if generation_type in {"flowchart", "mindmap"}:
+        max_tokens = 3600
+    elif generation_type in {"summary", "notes"}:
+        max_tokens = 2800
+    else:
+        max_tokens = 1800
     output = llm_service.generate(system_prompt, user_payload, fallback=fallback, temperature=0.42, max_tokens=max_tokens)
     save_generated_output(user_id, generation_type, output, doc_ids, sources)
     return {"output": output, "sources": sources}
@@ -297,7 +302,7 @@ def _overview_first_chunks(doc_ids: list[str], user_id: str) -> list[dict[str, A
             return (2, int(meta.get("chunk_index") or 0))
         return (3, int(meta.get("chunk_index") or 0))
 
-    return sorted(chunks, key=rank)[:12]
+    return sorted(chunks, key=rank)[:20]
 
 
 def _flowchart_coverage_chunks(doc_ids: list[str], user_id: str) -> list[dict[str, Any]]:

@@ -8,6 +8,11 @@ from typing import Any
 from app.dsa.llm_text import generate_text
 from app.utils.json_utils import clean_json_response, extract_json_object
 
+# Bump whenever scoring logic or report structure changes. A persisted report whose
+# stamp matches the current version can be served instantly from cache; anything
+# older is regenerated once so candidates never see stale scores or layouts.
+REPORT_SCHEMA_VERSION = "2026-06-01.2"
+
 
 def build_feedback_report(session: dict[str, Any]) -> dict[str, Any]:
     scores = _average_scores(session.get("scores", {}))
@@ -19,6 +24,7 @@ def build_feedback_report(session: dict[str, Any]) -> dict[str, Any]:
     exchange_count = int(session.get("exchange_count", 0) or 0)
     overall = _overall_score(scores, integrity["score"], round_section.get("round_score", 0), exchange_count, session)
     return {
+        "report_schema_version": REPORT_SCHEMA_VERSION,
         "session_id": session.get("session_id", ""),
         "round_type": round_type,
         "target_company": session.get("target_company", ""),
@@ -217,10 +223,22 @@ def _project_behavioral_section(session: dict[str, Any]) -> dict[str, Any]:
         weak_areas.append(
             f"{len(contradiction_history)} potential metric contradiction{'s' if len(contradiction_history) != 1 else ''} detected across turns."
         )
+    unverified_claims = _dedupe([
+        str(claim).strip()
+        for turn in turns
+        for claim in (turn.get("unverified_claims") or [])
+        if str(claim).strip()
+    ])
+    if unverified_claims:
+        weak_areas.append(
+            f"{len(unverified_claims)} claim{'s' if len(unverified_claims) != 1 else ''} could not be verified against your "
+            f"resume or earlier answers: {', '.join(unverified_claims[:4])}."
+        )
     parameter_scores = _project_parameter_scores(turns, latest_scores, latest_flags)
 
     return {
         "type": "project_behavioral",
+        "unverified_claims": unverified_claims,
         "title": "Project + Behavioural Round",
         "round_score": round(avg_score, 1),
         "parameter_scores": parameter_scores,
@@ -814,21 +832,29 @@ def _dsa_question_scoring(session: dict[str, Any]) -> dict[str, Any]:
 
 
 def _early_exit_penalty(session: dict[str, Any]) -> float:
+    # Only penalise when the candidate solved nothing and the session ran for
+    # less than 30% of allocated time — a clear no-show signal.
+    # elapsed_seconds is captured early in a session and is unreliable as a
+    # "total time spent" measure, so we apply this conservatively.
     scoring = _dsa_question_scoring(session)
-    missing_runs = int(scoring.get("missing_code_runs", 0) or 0)
-    total_questions = int(scoring.get("total_questions", 1) or 1)
-    if missing_runs <= 0:
+    solved = int(scoring.get("solved_questions", 0) or 0)
+
+    # Any solved question means the candidate put in real work — no time penalty.
+    if solved > 0:
         return 0.0
 
     prog = session.get("dsa_progress") or {}
-    penalty = min(45.0, missing_runs * (35.0 / max(total_questions, 1)))
     allocated_s = float(prog.get("allocated_minutes", 0) or 0) * 60
     elapsed_s = float(prog.get("elapsed_seconds", 0) or 0)
-    if allocated_s > 0 and elapsed_s > 0:
-        used = elapsed_s / allocated_s
-        if used < 0.5:
-            penalty += min(20.0, (0.5 - used) * 40)
-    return round(min(60.0, penalty), 1)
+    if allocated_s <= 0 or elapsed_s <= 0:
+        return 0.0
+
+    used = elapsed_s / allocated_s
+    if used >= 0.30:
+        return 0.0
+
+    # Up to 10 points deducted only for a truly minimal no-show session.
+    return round(min(10.0, (0.30 - used) * 33), 1)
 
     # Legacy implementation below is intentionally unreachable; kept temporarily to
     # avoid a broad rewrite in this already-edited file.
@@ -872,6 +898,36 @@ def _tab_switch_penalty(session: dict[str, Any]) -> float:
     return float(min(20, focus_loss * 5))
 
 
+def _dsa_explanation_score(session: dict[str, Any]) -> float:
+    """0-100 score for explanation quality: approach narration + complexity mention.
+
+    Pulls from the graph's turn scores (approach_quality + complexity_accuracy)
+    averaged across all turns where the candidate actually spoke.
+    """
+    dsa = session.get("dsa", {}) if isinstance(session.get("dsa"), dict) else {}
+    memory = dsa.get("memory") if isinstance(dsa.get("memory"), dict) else {}
+    turns = memory.get("turns") or []
+    approach_vals, complexity_vals = [], []
+    for turn in turns:
+        score = turn.get("score") if isinstance(turn.get("score"), dict) else {}
+        if isinstance(score.get("approach_quality"), (int, float)):
+            approach_vals.append(float(score["approach_quality"]))
+        if isinstance(score.get("complexity_accuracy"), (int, float)):
+            complexity_vals.append(float(score["complexity_accuracy"]))
+    avg_approach = sum(approach_vals) / len(approach_vals) if approach_vals else 0.0
+    avg_complexity = sum(complexity_vals) / len(complexity_vals) if complexity_vals else 0.0
+    # Normalise: graph stores scores as 0-1 floats; some serialised sessions have 0-10.
+    # Clamp to 0-100 after scaling.
+    def _to_100(v: float) -> float:
+        if v <= 1.0:
+            return v * 100
+        if v <= 10.0:
+            return v * 10
+        return min(v, 100.0)
+    # Equal weight: did they explain the approach AND reason about complexity?
+    return round(min(100.0, (_to_100(avg_approach) * 0.5 + _to_100(avg_complexity) * 0.5)), 1)
+
+
 def _overall_score(
     scores: dict[str, float],
     integrity_score: int,
@@ -880,28 +936,24 @@ def _overall_score(
     session: dict[str, Any] | None = None,
 ) -> float:
     if session and session.get("round_type", "dsa") == "dsa":
-        base = float(round_score or 0)
+        # round_score is the per-question performance spine: each solved question
+        # scores 100 on runnable test results, partial questions score on the
+        # fraction of tests passed plus a little explanation credit. Correct
+        # execution therefore dominates the overall score — explanation quality is
+        # only a light modifier so strong, working code is never erased by thin
+        # narration (and confident-but-wrong talk can't inflate a broken solution).
+        # Tab switches are NOT deducted here — they are already shown separately
+        # as the Integrity score and deducting them again would double-count.
+        explanation = _dsa_explanation_score(session)
+        base = round_score * 0.85 + explanation * 0.15
         base -= _early_exit_penalty(session)
-        base -= _tab_switch_penalty(session)
         return round(max(0.0, min(100.0, base)), 1)
-
-    if exchange_count == 0:
-        return 0.0
-
-    # For DSA: use the graph's accumulated session score as the primary signal.
-    # This avoids inflating the overall via keyword-based text scores that always
-    # return a non-zero floor regardless of candidate quality.
-    if session and session.get("round_type", "dsa") == "dsa":
-        dsa_mem = session.get("dsa", {})
-        sess_sc = dsa_mem.get("session_scores") if isinstance(dsa_mem.get("session_scores"), dict) else {}
-        sess_overall = float(sess_sc.get("overall", 0) or 0) * 100  # 0-100
-        if sess_overall > 0 or round_score > 0:
-            integrity_penalty = max(0.0, (100 - integrity_score) * 0.10)
-            base = sess_overall * 0.60 + round_score * 0.40
-            base -= _early_exit_penalty(session)
-            return round(max(0.0, min(100.0, base - integrity_penalty)), 1)
-        # No graph scores and no code: very low, capped at 5 (they showed up but did nothing)
-        return round(min(5.0, exchange_count * 0.5), 1)
+    if session and session.get("round_type") == "cs_fundamentals":
+        # CS is graded purely on demonstrated concept clarity: round_score is the
+        # correctness-gated average of the parameter scores (correct definitions,
+        # depth, application, communication). Integrity is shown separately and
+        # never blended in — a clean session shouldn't inflate a weak-concept score.
+        return round(max(0.0, min(100.0, float(round_score or 0))), 1)
     if session and session.get("round_type") == "project_behavioral":
         return round(max(0.0, min(100.0, float(round_score or 0))), 1)
     # Non-DSA rounds: text-analysis based scoring
@@ -909,6 +961,20 @@ def _overall_score(
     communication = avg * 20 if avg > 0 else 0
     blended = (communication * 0.35) + (round_score * 0.5) + (integrity_score * 0.15)
     return round(max(0, min(100, blended)), 1)
+
+
+def _verdict_signal_from_overall(overall: float) -> str:
+    """Map the deterministic overall score to a hiring verdict so the verdict card
+    can never contradict the score shown (e.g. 'Lean Hire' next to 0/100)."""
+    if overall >= 82:
+        return "Strong Hire"
+    if overall >= 68:
+        return "Hire"
+    if overall >= 52:
+        return "Lean Hire"
+    if overall >= 35:
+        return "Lean Reject"
+    return "Reject"
 
 
 def _hiring_signal(overall: float) -> str:
@@ -929,10 +995,13 @@ def _summary(session: dict[str, Any], section: dict[str, Any], overall: float) -
     evidence_count = len(section.get("evidence", []))
     if session.get("round_type", "dsa") == "dsa":
         basis = section.get("scoring_basis", {}) if isinstance(section.get("scoring_basis"), dict) else {}
+        solved = basis.get('solved_questions', 0)
+        total = basis.get('total_questions', 1)
         return (
-            f"{title} report for {role} at {company}. The score is {overall}/100 from "
-            f"{basis.get('solved_questions', 0)}/{basis.get('total_questions', 1)} solved coding question(s), "
-            "with limited explanation credit only when the answer was relevant. Integrity is shown separately and only tab switches reduce this score."
+            f"{title} report for {role} at {company}. "
+            f"Score: {overall}/100 — {solved}/{total} questions solved with runnable code, "
+            "weighted primarily on test results and modified by explanation quality. "
+            "Integrity is shown separately."
         )
     return f"{title} report for {role} at {company}. The score is {overall}/100 based on {evidence_count} recorded evidence item{'s' if evidence_count != 1 else ''}, round-specific performance, and integrity signals."
 
@@ -1307,12 +1376,14 @@ async def build_feedback_report_async(session: dict[str, Any]) -> dict[str, Any]
             report["hiring_signal"] = verdict_signal
 
     elif round_type == "cs_fundamentals":
-        cs_eval = round_eval
-        if cs_eval:
-            report["cs_evaluation"] = cs_eval
-            verdict_signal = (cs_eval.get("final_verdict") or {}).get("signal", "")
-            if verdict_signal:
-                report["hiring_signal"] = verdict_signal
+        # Always produce a compact, concept-clarity-grounded evaluation — the
+        # deterministic parameter scores are authoritative whether or not the LLM
+        # deep-eval was available, so the report is consistent and never cluttered.
+        cs_eval = _simplify_cs_evaluation(round_eval, session, report)
+        report["cs_evaluation"] = cs_eval
+        verdict_signal = (cs_eval.get("final_verdict") or {}).get("signal", "")
+        if verdict_signal:
+            report["hiring_signal"] = verdict_signal
 
     elif round_type == "project_behavioral":
         pb_eval = round_eval
@@ -1692,6 +1763,23 @@ def _reconcile_dsa_evaluation(ev: dict[str, Any], session: dict[str, Any], base:
     return ev
 
 
+def _dsa_topic_labels(session: dict[str, Any]) -> list[str]:
+    """Collect all actual DSA topic names from every assigned problem this session."""
+    topics: list[str] = []
+    # Primary: topics from each question result
+    for run in (session.get("dsa_question_results") or []):
+        for t in (run.get("problem_topics") or []):
+            label = str(t).replace("_", " ").title()
+            if label and label not in topics:
+                topics.append(label)
+    # Fallback: current problem topics
+    for t in ((session.get("problem") or {}).get("topics") or []):
+        label = str(t).replace("_", " ").title()
+        if label and label not in topics:
+            topics.append(label)
+    return topics
+
+
 def _simplify_dsa_evaluation(ev: dict[str, Any], session: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
     """Keep the DSA report focused on simple candidate-facing fields."""
     if not isinstance(ev, dict):
@@ -1702,23 +1790,52 @@ def _simplify_dsa_evaluation(ev: dict[str, Any], session: dict[str, Any], base: 
     solved_q = int(scoring.get("solved_questions", 0) or 0)
     code_score = int(round((solved_q / max(total_q, 1)) * 100))
 
-    metrics = {m.get("name"): int(m.get("score", 0) or 0) for m in ev.get("core_metrics", []) if isinstance(m, dict)}
-    communication = metrics.get("Communication & Explanation", 0)
-    concept_clarity = int(round((
-        metrics.get("Problem Solving Ability", 0)
-        + metrics.get("DSA Knowledge", 0)
-        + metrics.get("Complexity Analysis", metrics.get("Optimization Skill", 0))
-    ) / 3))
-    confidence = metrics.get("Confidence During Interview", 0)
+    # Explanation quality: approach narration + complexity reasoning (0-100)
+    explanation_score = int(_dsa_explanation_score(session))
 
-    problem_topics = (session.get("problem", {}) or {}).get("topics") or []
+    # Approach & Problem Solving: brute-force → optimal path + pattern recognition
     dsa = session.get("dsa", {}) if isinstance(session.get("dsa"), dict) else {}
-    known_weak = [str(x).replace("_", " ").title() for x in (dsa.get("known_weak_areas") or [])]
-    known_strong = [str(x).replace("_", " ").title() for x in (dsa.get("known_strong_areas") or [])]
-    topic_labels = [str(t).replace("_", " ").title() for t in problem_topics]
+    memory = dsa.get("memory") if isinstance(dsa.get("memory"), dict) else {}
+    turns = memory.get("turns") or []
+    approach_vals, pattern_vals = [], []
+    for turn in turns:
+        score = turn.get("score") if isinstance(turn.get("score"), dict) else {}
+        if isinstance(score.get("approach_quality"), (int, float)):
+            approach_vals.append(float(score["approach_quality"]))
+        if isinstance(score.get("complexity_accuracy"), (int, float)):
+            pattern_vals.append(float(score["complexity_accuracy"]))
+    def _norm(v: float) -> float:
+        if v <= 1.0: return v * 100
+        if v <= 10.0: return v * 10
+        return min(v, 100.0)
+    avg_approach = _norm(sum(approach_vals) / len(approach_vals)) if approach_vals else 0.0
+    avg_pattern = _norm(sum(pattern_vals) / len(pattern_vals)) if pattern_vals else 0.0
+    approach_score = int(round(min(100.0, avg_approach * 0.7 + avg_pattern * 0.3)))
 
-    strong_topics = known_strong or (topic_labels if solved_q == total_q and solved_q > 0 else [])
-    weak_topics = known_weak or (topic_labels if solved_q < total_q else [])
+    # DSA topics: only actual topic names from problems, not skill labels
+    all_topics = _dsa_topic_labels(session)
+    # Topics from solved questions → strong; topics from unsolved → weak
+    solved_topics: list[str] = []
+    unsolved_topics: list[str] = []
+    for q in scoring.get("questions") or []:
+        for t in (q.get("problem_topics") or []):
+            label = str(t).replace("_", " ").title()
+            if q.get("solved"):
+                if label and label not in solved_topics:
+                    solved_topics.append(label)
+            else:
+                if label and label not in unsolved_topics:
+                    unsolved_topics.append(label)
+    # Fallback: no per-question topic data → use all topics with code_score as signal
+    if not solved_topics and not unsolved_topics:
+        if solved_q == total_q and solved_q > 0:
+            solved_topics = all_topics
+        elif solved_q == 0:
+            unsolved_topics = all_topics
+        else:
+            mid = max(1, len(all_topics) // 2)
+            solved_topics = all_topics[:mid]
+            unsolved_topics = all_topics[mid:]
 
     simple_metrics = [
         {
@@ -1728,24 +1845,37 @@ def _simplify_dsa_evaluation(ev: dict[str, Any], session: dict[str, Any], base: 
             "note": "Calculated only from assigned questions with all runnable test cases passing.",
         },
         {
-            "name": "Communication",
-            "score": communication,
-            "label": _simple_metric_label(communication),
-            "note": "Based on relevant explanation and narration captured during the round.",
+            "name": "Explanation Quality",
+            "score": explanation_score,
+            "label": _simple_metric_label(explanation_score),
+            "note": "Did you walk through your approach and reason about time/space complexity?",
         },
         {
-            "name": "Concept Clarity",
-            "score": concept_clarity,
-            "label": _simple_metric_label(concept_clarity),
-            "note": "Combines problem-solving, DSA knowledge, and complexity reasoning signals.",
-        },
-        {
-            "name": "Confidence",
-            "score": confidence,
-            "label": _simple_metric_label(confidence),
-            "note": "Represents observed composure; it does not boost the final score.",
+            "name": "Approach & Problem Solving",
+            "score": approach_score,
+            "label": _simple_metric_label(approach_score),
+            "note": "Did you reach the optimal solution and identify the right algorithmic pattern?",
         },
     ]
+
+    # --- legacy block below replaced; keeping variable names for the return dict ---
+    confidence = 0  # no longer shown; kept so downstream refs don't crash
+    communication = explanation_score
+    concept_clarity = approach_score
+
+    problem_topics = (session.get("problem", {}) or {}).get("topics") or []
+    topic_labels = [str(t).replace("_", " ").title() for t in problem_topics]
+
+    strong_topics = solved_topics[:6]
+    weak_topics = unsolved_topics[:6]
+
+    # Ground the verdict in the deterministic overall score so the verdict card can
+    # never contradict the number shown (no "Lean Hire" beside a 0/100). The LLM may
+    # still own the prose; we only correct the signal and confidence.
+    overall = float(base.get("overall_score", 0) or 0)
+    final_verdict = dict(ev.get("final_verdict") or {})
+    final_verdict["signal"] = _verdict_signal_from_overall(overall)
+    final_verdict["confidence_score"] = round(overall)
 
     return {
         "core_metrics": simple_metrics,
@@ -1761,12 +1891,12 @@ def _simplify_dsa_evaluation(ev: dict[str, Any], session: dict[str, Any], base: 
         },
         "weak_dsa_topics": weak_topics[:6],
         "strong_dsa_topics": strong_topics[:6],
-        "final_verdict": ev.get("final_verdict", {}),
+        "final_verdict": final_verdict,
         "question_performance": _build_question_performance(
             (dsa.get("memory") if isinstance(dsa.get("memory"), dict) else {}),
             session,
         ),
-        "_source": ev.get("_source", "simplified"),
+        "_source": ev.get("_source") or "llm",
     }
 
 
@@ -2646,6 +2776,105 @@ async def _run_cs_deep_eval(session: dict[str, Any], base: dict[str, Any]) -> di
     except (json.JSONDecodeError, TypeError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _simplify_cs_evaluation(
+    ev: dict[str, Any] | None, session: dict[str, Any], base: dict[str, Any]
+) -> dict[str, Any]:
+    """Compact, concept-clarity-grounded CS report.
+
+    The deterministic, correctness-gated parameter scores (Conceptual Clarity,
+    Correctness, Examples & Application, Depth, Communication) are authoritative —
+    each sub-skill is already weighted by per-question correctness, so a
+    fluent-but-wrong answer cannot inflate them. The LLM is used only for genuine,
+    evidence-based misconceptions and a short list of recommendations. Everything
+    speculative and cluttering (8 free-floating LLM metrics, engineering-intuition,
+    follow-up pattern, explanation coaching, benchmarking, topic_profiles) is
+    dropped so the candidate sees one honest, consistent set of numbers.
+    """
+    ev = ev if isinstance(ev, dict) else {}
+    breakdown = base.get("round_breakdown", {}) if isinstance(base.get("round_breakdown"), dict) else {}
+    # Prefer the deterministic, correctness-gated parameter scores from the round
+    # breakdown. The top-level report["parameter_scores"] may have been overwritten
+    # by the LLM synthesis pass, which is exactly the un-grounded scoring we want to
+    # avoid here — concept clarity must come from the correctness gate.
+    param_scores = breakdown.get("parameter_scores") or base.get("parameter_scores") or []
+
+    def _as_int(v: Any) -> int:
+        try:
+            return int(round(float(v)))
+        except (TypeError, ValueError):
+            return 0
+
+    core_metrics = [
+        {
+            "name": p.get("name", ""),
+            "score": _as_int(p.get("score", 0)),
+            "label": _simple_metric_label(_as_int(p.get("score", 0))),
+            "note": p.get("note", ""),
+        }
+        for p in param_scores
+        if isinstance(p, dict) and p.get("name")
+    ]
+
+    topic_breakdown = [
+        {
+            "topic": t.get("topic", ""),
+            "score": _as_int(t.get("mastery", 0)),
+            "label": _simple_metric_label(_as_int(t.get("mastery", 0))),
+            "note": t.get("note", ""),
+        }
+        for t in (breakdown.get("topic_mastery") or [])
+        if isinstance(t, dict) and t.get("topic")
+    ]
+
+    # Genuine, evidence-based misconceptions only.
+    misconceptions = [
+        m
+        for m in (ev.get("misconceptions") or [])
+        if isinstance(m, dict) and (m.get("concept") or m.get("what_was_said"))
+    ][:4]
+
+    # Short, actionable recommendations — LLM first, deterministic weak areas as fallback.
+    recommendations: list[dict[str, Any]] = []
+    for rec in ev.get("improvement_recommendations") or []:
+        if isinstance(rec, dict) and rec.get("recommendation"):
+            recommendations.append(
+                {
+                    "category": rec.get("category", "Concept Gap"),
+                    "recommendation": rec.get("recommendation", ""),
+                    "priority": rec.get("priority", "medium"),
+                }
+            )
+    if not recommendations:
+        for w in (base.get("weak_areas") or [])[:3]:
+            recommendations.append(
+                {"category": "Concept Gap", "recommendation": str(w), "priority": "medium"}
+            )
+    recommendations = recommendations[:4]
+
+    overall = float(base.get("overall_score", 0) or 0)
+    llm_verdict = ev.get("final_verdict") if isinstance(ev.get("final_verdict"), dict) else {}
+    final_verdict = {
+        "signal": _verdict_signal_from_overall(overall),
+        "confidence_score": round(overall),
+        "summary": str(llm_verdict.get("summary") or base.get("summary") or "").strip(),
+        "biggest_strength": llm_verdict.get("biggest_strength")
+        or (max(core_metrics, key=lambda m: m["score"])["name"] if core_metrics else ""),
+        "biggest_gap": llm_verdict.get("biggest_gap")
+        or (min(core_metrics, key=lambda m: m["score"])["name"] if core_metrics else ""),
+        "most_important_next_step": llm_verdict.get("most_important_next_step")
+        or (recommendations[0]["recommendation"] if recommendations else ""),
+    }
+
+    return {
+        "core_metrics": core_metrics,
+        "topic_breakdown": topic_breakdown,
+        "misconceptions": misconceptions,
+        "improvement_recommendations": recommendations,
+        "final_verdict": final_verdict,
+        "_source": ev.get("_source") or ("llm" if ev else "heuristic"),
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
