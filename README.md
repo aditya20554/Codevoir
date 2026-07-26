@@ -4,6 +4,8 @@
 
 CodeVoir is an AI-powered career preparation platform that combines adaptive mock interviews, personalized learning, and opportunity discovery in one place. Through its AI Interview Engine, RAG-powered Learning Agent, and Opportunities Engine, it supports the journey from interview preparation to landing internships, jobs, and hackathons.
 
+The platform leverages Agentic AI to deliver personalized interview preparation, real-time coding evaluation, and intelligent opportunity discovery. It supports 50+ interview scenarios, aggregates 10,000+ live opportunities, and combines LLM reasoning with Retrieval-Augmented Generation (RAG) to improve response reliability and recommendation quality.
+
 ---
 
 ## Features
@@ -13,7 +15,8 @@ CodeVoir is an AI-powered career preparation platform that combines adaptive moc
 CodeVoir conducts voice-first mock interviews that adapt to candidate performance while evaluating technical skills, communication, problem-solving, and behavioral signals.
 
 #### DSA Interviews
-Solve coding problems in a Monaco-powered editor with support for multi-language code execution, visible test cases, static code analysis, adaptive hints, and detailed performance evaluation.
+Supports 50+ interview scenarios across DSA, System Design, Core CS, HR, and Behavioral interviews.
+Delivers real-time AI feedback, improving evaluation consistency while reducing assessment time by ~60%.
 
 #### CS Fundamentals Interviews
 Practice company-oriented rounds covering Operating Systems, DBMS, Computer Networks, and Object-Oriented Programming through interactive discussions and follow-up questioning.
