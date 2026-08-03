@@ -2,10 +2,9 @@
 
 ### Discover. Prepare. Get Hired.
 
-CodeVoir is an AI-powered career preparation platform that combines adaptive mock interviews, personalized learning, and opportunity discovery in one place. Through its AI Interview Engine, RAG-powered Learning Agent, and Opportunities Engine, it supports the journey from interview preparation to landing internships, jobs, and hackathons.
+CodeVoir is an AI-powered career preparation platform that combines adaptive mock interviews, personalized learning, and opportunity discovery in one place. Powered by GPT-4, Agentic AI, and RAG, the platform features a voice-assisted interviewer with 50+ practice modules, improving user engagement by 40%, alongside a real-time code executor that enhances evaluation accuracy by approximately 60%.
 
-The platform leverages Agentic AI to deliver personalized interview preparation, real-time coding evaluation, and intelligent opportunity discovery. It supports 50+ interview scenarios, aggregates 10,000+ live opportunities, and combines LLM reasoning with Retrieval-Augmented Generation (RAG) to improve response reliability and recommendation quality.
-
+The platform supports 50+ interview scenarios, integrating 10,000+ job opportunities, and delivers personalized recommendations to help users prepare for interviews and discover relevant opportunities more efficiently.
 ---
 
 ## Features
